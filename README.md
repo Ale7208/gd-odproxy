@@ -20,8 +20,8 @@ The server listens on `0.0.0.0:10000` by default. Set `PORT` to change the port.
 
 Set `UPSTREAM_MODE` to select the upstream transport:
 
-- `direct` (default): connect directly to the approved upstream host.
-- `opendash`: route requests through `https://opendashweb.com/odproxy/`.
+- `opendash` (default): route requests through `https://opendashweb.com/odproxy/`.
+- `direct`: connect directly to the approved upstream host.
 
 ```sh
 UPSTREAM_MODE=direct PORT=10000 npm start
@@ -33,7 +33,7 @@ Proxy requests use `/odproxy/<approved-host>/<path>?<query>`. The health endpoin
 
 The proxy accepts these domains and their subdomains: `boomlings.com`, `robtopgames.org`, `ngfiles.com`, `newgrounds.com`, `geometrydashfiles.b-cdn.net`, `geometrydashcontent.b-cdn.net`, `geometrydashfiles.com`, `geode-sdk.org`, `songfilehub.com`, and `gdmobilewrlist.com`. Redirect destinations are checked against the same allowlist.
 
-Browser origins are restricted to `gd-webport.pages.dev` and its subdomains, plus localhost for development. Browser cookies and hop-by-hop headers are not forwarded. Request bodies are limited to 32 MiB.
+Browser origins are restricted to `gd-webport.pages.dev` and its subdomains, plus localhost for development. Browser cookies and hop-by-hop headers are not forwarded. Request bodies are limited to 32 MiB. Upstream requests have a 30-second timeout. Byte-range requests and partial-content responses are forwarded for media seeking and resumable downloads.
 
 ## Docker
 
