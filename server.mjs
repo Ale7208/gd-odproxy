@@ -10,29 +10,17 @@ const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 const ROOTS = Object.freeze(["boomlings.com","robtopgames.org","ngfiles.com","newgrounds.com","geometrydashfiles.b-cdn.net","geometrydashcontent.b-cdn.net","geometrydashfiles.com","geode-sdk.org","songfilehub.com","gdmobilewrlist.com"]);
 const REQUEST_HOP = new Set(["connection","keep-alive","proxy-authenticate","proxy-authorization","te","trailer","transfer-encoding","upgrade","host","content-length","accept-encoding","origin","referer","cookie","cookie2","expect"]);
 const RESPONSE_HOP = new Set([...REQUEST_HOP].filter(name=>name!=="content-length").concat("set-cookie","set-cookie2"));
-const HTTP_ERROR_DESCRIPTIONS = Object.freeze({
-  520: "The upstream returned an unknown server error.",
-  521: "The upstream web server is down.",
-  522: "The connection to the upstream web server timed out.",
-  523: "The upstream server is unreachable.",
-  524: "The upstream connected but did not respond in time.",
-  525: "The TLS handshake with the upstream failed.",
-  526: "The upstream TLS certificate is invalid.",
-  527: "The upstream gateway reported a Railgun error.",
-  598: "A network read timeout occurred.",
-  599: "A network connection timeout occurred.",
-});
-const HTTP_ERROR_STATUS_TEXT = Object.freeze({
-  520: "Unknown Error",
-  521: "Web Server Is Down",
-  522: "Connection Timed Out",
-  523: "Origin Is Unreachable",
-  524: "A Timeout Occurred",
-  525: "SSL Handshake Failed",
-  526: "Invalid SSL Certificate",
-  527: "Railgun Error",
-  598: "Network Read Timeout",
-  599: "Network Connect Timeout",
+const HTTP_ERROR_DETAILS = Object.freeze({
+  520: { statusText: "Unknown Error", message: "The upstream returned an unknown server error." },
+  521: { statusText: "Web Server Is Down", message: "The upstream web server is down." },
+  522: { statusText: "Connection Timed Out", message: "The connection to the upstream web server timed out." },
+  523: { statusText: "Origin Is Unreachable", message: "The upstream server is unreachable." },
+  524: { statusText: "A Timeout Occurred", message: "The upstream connected but did not respond in time." },
+  525: { statusText: "SSL Handshake Failed", message: "The TLS handshake with the upstream failed." },
+  526: { statusText: "Invalid SSL Certificate", message: "The upstream TLS certificate is invalid." },
+  527: { statusText: "Railgun Error", message: "The upstream gateway reported a Railgun error." },
+  598: { statusText: "Network Read Timeout", message: "A network read timeout occurred." },
+  599: { statusText: "Network Connect Timeout", message: "A network connection timeout occurred." },
 });
 
 export function isAllowedHost(value) {
@@ -97,8 +85,8 @@ function responseHeaders(response,request) {
   }
   const origin=request.headers.get("Origin");
   if(response.status>=400){
-    const statusText=response.statusText||http.STATUS_CODES[response.status]||HTTP_ERROR_STATUS_TEXT[response.status]||"Upstream HTTP error";
-    h.set("X-Proxy-Error-Description",HTTP_ERROR_DESCRIPTIONS[response.status]||`The upstream returned HTTP ${response.status} (${statusText}).`);
+    const statusText=response.statusText||http.STATUS_CODES[response.status]||HTTP_ERROR_DETAILS[response.status]?.statusText||"Upstream HTTP error";
+    h.set("X-Proxy-Error-Description",HTTP_ERROR_DETAILS[response.status]?.message||`The upstream returned HTTP ${response.status} (${statusText}).`);
   }
   if(origin&&allowedOrigin(origin)){
     h.set("Access-Control-Allow-Origin","*");
@@ -230,7 +218,7 @@ export function createProxyHandler({fetchImpl=globalThis.fetch,upstreamMode=proc
       const upstream=await fetchRedirects(selectedFetch,target,request.method,requestHeaders(request),body,upstreamSignal);
       return new Response([204,205,304].includes(upstream.status)?null:upstream.body,{
         status:upstream.status,
-        statusText:upstream.statusText||http.STATUS_CODES[upstream.status]||HTTP_ERROR_STATUS_TEXT[upstream.status]||"",
+        statusText:upstream.statusText||http.STATUS_CODES[upstream.status]||HTTP_ERROR_DETAILS[upstream.status]?.statusText||"",
         headers:responseHeaders(upstream,request),
       });
     }catch(error){
