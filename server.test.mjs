@@ -5,6 +5,59 @@ import http from "node:http";
 
 const base = "https://gd-webport-proxy.example/odproxy/";
 
+
+test("forwards byte range requests and preserves partial-content headers", async () => {
+  let capturedRange;
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async (_url, init) => {
+    capturedRange = init.headers.get("range");
+    return new Response("audio-bytes", {
+      status: 206,
+      headers: {
+        "Content-Type": "audio/mpeg",
+        "Content-Length": "11",
+        "Content-Range": "bytes 0-10/100",
+        "Accept-Ranges": "bytes",
+      },
+    });
+  }});
+  const response = await handler(new Request(base + "audio.ngfiles.com/song.mp3", {
+    headers: { Range: "bytes=0-10" },
+  }));
+  assert.equal(capturedRange, "bytes=0-10");
+  assert.equal(response.status, 206);
+  assert.equal(response.headers.get("content-type"), "audio/mpeg");
+  assert.equal(response.headers.get("content-length"), "11");
+  assert.equal(response.headers.get("content-range"), "bytes 0-10/100");
+  assert.equal(response.headers.get("accept-ranges"), "bytes");
+  assert.equal(await response.text(), "audio-bytes");
+});
+
+test("returns 504 when the upstream exceeds the configured timeout", async () => {
+  const handler = createProxyHandler({
+    upstreamMode: "direct",
+    upstreamTimeoutMs: 20,
+    fetchImpl: async (_url, init) => await new Promise((_resolve, reject) => {
+      init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+    }),
+  });
+  const response = await handler(new Request(base + "www.boomlings.com/database/getGJLevels21.php"));
+  assert.equal(response.status, 504);
+  assert.match(await response.text(), /timed out/i);
+});
+
+test("preserves upstream response encoding metadata", async () => {
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () => new Response("compressed-payload", {
+    headers: {
+      "Content-Type": "application/octet-stream",
+      "Content-Encoding": "gzip",
+      "Content-Length": "18",
+    },
+  }) });
+  const response = await handler(new Request(base + "www.boomlings.com/file.bin"));
+  assert.equal(response.headers.get("content-encoding"), "gzip");
+  assert.equal(response.headers.get("content-length"), "18");
+});
+
 test("health endpoint responds without contacting an upstream", async () => {
   const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () => { throw new Error("unexpected fetch"); } });
   const response = await handler(new Request("https://proxy.example/healthz"));
