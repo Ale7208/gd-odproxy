@@ -301,13 +301,6 @@ export function createProxyHandler({fetchImpl=globalThis.fetch,upstreamMode=proc
     : fetchImpl;
   return async function handle(request) {
     const incoming=new URL(request.url);
-    if(incoming.pathname==="/"&&(request.method==="GET"||request.method==="HEAD")){
-      const status={status:"online",service:"gd-odproxy",health:"/healthz"};
-      return new Response(request.method==="HEAD"?null:JSON.stringify(status),{
-        status:200,
-        headers:{"Content-Type":"application/json; charset=utf-8","Cache-Control":"no-store"},
-      });
-    }
     if(incoming.pathname==="/healthz"&&(request.method==="GET"||request.method==="HEAD"))return new Response(request.method==="HEAD"?null:"ok",{status:200,headers:{"Content-Type":"text/plain; charset=utf-8","Cache-Control":"no-store"}});
     const origin=request.headers.get("Origin");
     if(!allowedOrigin(origin))return errorResponse("Origin is not allowed.",403,request,false);
