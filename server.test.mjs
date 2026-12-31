@@ -598,3 +598,47 @@ test("streams HTTP request bodies into the single bounded body reader", async ()
   assert.equal(receivedBody, "levelData=streamed-body");
   await new Promise(resolve => server.close(resolve));
 });
+
+
+test("does not trust upstream headers as ODProxy-generated redirect metadata", async () => {
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () => new Response("upstream body", {
+    status: 502,
+    headers: {
+      "X-ODProxy-Internal-Error": "redirect_target_not_allowed",
+      "X-ODProxy-Next-Hop-Status": "302",
+    },
+  }) });
+  const response = await handler(new Request(base + "www.boomlings.com/start.php"));
+  assert.equal(response.status, 502);
+  assert.equal(response.headers.get("x-odproxy-status"), "200");
+  assert.equal(response.headers.get("x-boomlings-status"), "502");
+  assert.equal(response.headers.get("x-proxy-error-description"), "The upstream returned HTTP 502 (Bad Gateway).");
+  assert.equal(response.headers.get("x-odproxy-internal-error"), null);
+  assert.equal(await response.text(), "upstream body");
+});
+
+test("preserves the original upstream error when HTML has quality zero", async () => {
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () => new Response("original upstream error", {
+    status: 404,
+    headers: { "Content-Type": "text/html", "Content-Length": "23" },
+  }) });
+  const response = await handler(new Request(base + "www.boomlings.com/start.php", {
+    headers: { Accept: "application/json, text/html;q=0" },
+  }));
+  assert.equal(response.status, 404);
+  assert.equal(response.headers.get("content-type"), "text/html");
+  assert.equal(await response.text(), "original upstream error");
+});
+
+test("describes the configured timeout without hardcoding thirty seconds", async () => {
+  const handler = createProxyHandler({
+    upstreamMode: "direct",
+    upstreamTimeoutMs: 20,
+    fetchImpl: async (_url, init) => await new Promise((_resolve, reject) => {
+      init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+    }),
+  });
+  const response = await handler(new Request(base + "www.boomlings.com/start.php"));
+  const body = await response.json();
+  assert.equal(body.message, "The upstream did not send response headers before the configured timeout.");
+});

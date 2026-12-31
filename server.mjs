@@ -54,6 +54,16 @@ function usesOpenDash(upstreamMode,target) {
 function diagnosticStatus(value) {
   return /^\d{3}$/.test(value||"")?Number(value):value;
 }
+function acceptsHtml(request) {
+  return (request.headers.get("Accept")||"").split(",").some(range=>{
+    const [media,...parameters]=range.trim().split(";");
+    if(media.trim().toLowerCase()!=="text/html")return false;
+    const quality=parameters.find(parameter=>parameter.trim().toLowerCase().startsWith("q="));
+    if(!quality)return true;
+    const value=Number(quality.trim().slice(2));
+    return Number.isFinite(value)&&value>0&&value<=1;
+  });
+}
 function allowedOrigin(origin) {
   if(!origin||origin==="null")return true;
   try {
@@ -112,7 +122,7 @@ function requestHeaders(request) {
   }
   return h;
 }
-function responseHeaders(response,request,{routeDiagnostics}) {
+function responseHeaders(response,request,{routeDiagnostics,internalError}) {
   const h=new Headers(response.headers);
   for(const name of [...h.keys()]){
     const lower=name.toLowerCase();
@@ -123,7 +133,6 @@ function responseHeaders(response,request,{routeDiagnostics}) {
     h.delete("content-length");
   }
   const origin=request.headers.get("Origin");
-  const internalError=h.get("X-ODProxy-Internal-Error");
   h.delete("X-ODProxy-Internal-Error");
   h.delete("X-ODProxy-Next-Hop-Status");
   if(internalError){
@@ -163,11 +172,11 @@ async function readBody(request,limit=MAX_BODY_BYTES,acquireSlot) {
       if(total>limit){await reader.cancel();throw new RangeError("Request body too large");}
       chunks.push(Buffer.from(value));
     }
+    return Buffer.concat(chunks,total);
   } finally {
     reader?.releaseLock();
     release();
   }
-  return Buffer.concat(chunks,total);
 }
 async function fetchRedirects(fetchImpl,initialUrl,method,headers,body,signal,upstreamMode) {
   let target=initialUrl,currentMethod=method,currentBody=body,currentHeaders=new Headers(headers);
@@ -188,18 +197,12 @@ async function fetchRedirects(fetchImpl,initialUrl,method,headers,body,signal,up
     if(!REDIRECTS.has(response.status)||!location)return {response,target,routeDiagnostics};
     if(redirects>=MAX_REDIRECTS){
       try{await response.body?.cancel();}catch{}
-      return {response:new Response("Too many upstream redirects.",{status:508,headers:{
-        "X-ODProxy-Internal-Error":"redirect_limit_exceeded",
-        "X-ODProxy-Next-Hop-Status":String(response.status),
-      }}),target,routeDiagnostics};
+      return {response:new Response("Too many upstream redirects.",{status:508}),target,routeDiagnostics,internalError:"redirect_limit_exceeded"};
     }
     const next=new URL(location,target);
     if(next.protocol!=="https:"||next.username||next.password||next.port||!isAllowedHost(next.hostname)){
       try{await response.body?.cancel();}catch{}
-      return {response:new Response("Upstream redirect target is not allowed.",{status:502,headers:{
-        "X-ODProxy-Internal-Error":"redirect_target_not_allowed",
-        "X-ODProxy-Next-Hop-Status":String(response.status),
-      }}),target,routeDiagnostics};
+      return {response:new Response("Upstream redirect target is not allowed.",{status:502}),target,routeDiagnostics,internalError:"redirect_target_not_allowed"};
     }
     if(next.origin!==target.origin){for(const name of [...currentHeaders.keys()])if(/^(authorization|proxy-authorization|cookie2?)$|(?:auth|token|secret|api[-_]?key|session|csrf|xsrf|credential|password)/i.test(name))currentHeaders.delete(name);}
     if((response.status===303&&currentMethod!=="HEAD")||((response.status===301||response.status===302)&&currentMethod==="POST")){
@@ -234,7 +237,7 @@ function upstreamTimeoutResponse(target,routedThroughOpenDash,request) {
     status:504,
     category:"timeout",
     code:"UPSTREAM_TIMEOUT",
-    message:"The upstream did not send response headers within 30 seconds.",
+    message:"The upstream did not send response headers before the configured timeout.",
     details:"ODProxy stopped waiting for the configured upstream. The response body was not received.",
     upstreamHost:target.hostname,
     diagnostics:{
@@ -346,10 +349,10 @@ export function createProxyHandler({fetchImpl=globalThis.fetch,upstreamMode=proc
     const upstreamSignal=AbortSignal.any([request.signal,timeoutController.signal]);
     try{
       const upstreamResult=await fetchRedirects(selectedFetch,target,request.method,requestHeaders(request),body,upstreamSignal,upstreamMode);
-      const {response:upstream,routeDiagnostics}=upstreamResult;
-      const headers=responseHeaders(upstream,request,{routeDiagnostics});
+      const {response:upstream,routeDiagnostics,internalError}=upstreamResult;
+      const headers=responseHeaders(upstream,request,{routeDiagnostics,internalError});
       const statusText=upstream.statusText||http.STATUS_CODES[upstream.status]||HTTP_ERROR_DETAILS[upstream.status]?.statusText||"";
-      if(upstream.status>=400&&/text\/html/i.test(request.headers.get("Accept")||"")){
+      if(upstream.status>=400&&acceptsHtml(request)){
         const isBoomlings=routeDiagnostics.boomlingsStatus!=="not-applicable";
         const boomlingsStatus=headers.get("X-Boomlings-Status");
         const diagnostics={
