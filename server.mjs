@@ -172,18 +172,34 @@ async function readBody(request,limit=MAX_BODY_BYTES,acquireSlot) {
       if(total>limit){await reader.cancel();throw new RangeError("Request body too large");}
       chunks.push(Buffer.from(value));
     }
-    return Buffer.concat(chunks,total);
+    return {body:Buffer.concat(chunks,total),release};
+  } catch(error) {
+    release();
+    throw error;
   } finally {
     reader?.releaseLock();
-    release();
   }
 }
 async function fetchRedirects(fetchImpl,initialUrl,method,headers,body,signal,upstreamMode) {
   let target=initialUrl,currentMethod=method,currentBody=body,currentHeaders=new Headers(headers);
   const routeDiagnostics={openDashStatus:"not-used",boomlingsStatus:"not-applicable"};
   for(let redirects=0;;redirects++){
-    const response=await fetchImpl(target.href,{method:currentMethod,headers:currentHeaders,body:currentMethod==="GET"||currentMethod==="HEAD"?undefined:currentBody,redirect:"manual",signal});
     const throughOpenDash=usesOpenDash(upstreamMode,target);
+    let response;
+    try{
+      response=await fetchImpl(target.href,{method:currentMethod,headers:currentHeaders,body:currentMethod==="GET"||currentMethod==="HEAD"?undefined:currentBody,redirect:"manual",signal});
+    }catch(error){
+      if(throughOpenDash)routeDiagnostics.openDashStatus="no-http-response";
+      if(isBoomlingsHost(target.hostname))routeDiagnostics.boomlingsStatus=throughOpenDash?"unknown":"no-http-response";
+      const wrapped=new Error(error?.message||"Upstream request failed",{cause:error});
+      wrapped.name=error?.name||"Error";
+      wrapped.code=error?.code;
+      wrapped.closeCode=error?.closeCode;
+      wrapped.statusCode=error?.statusCode;
+      wrapped.routeDiagnostics={...routeDiagnostics};
+      wrapped.upstreamTarget=target;
+      throw wrapped;
+    }
     if(throughOpenDash){
       routeDiagnostics.openDashStatus=String(response.status);
       if(isBoomlingsHost(target.hostname)){
@@ -229,8 +245,7 @@ const TRANSPORT_ERRORS = Object.freeze({
   UNABLE_TO_VERIFY_LEAF_SIGNATURE: ["TLS_CERTIFICATE_UNTRUSTED", "The upstream TLS certificate chain could not be verified."],
 });
 
-function upstreamTimeoutResponse(target,routedThroughOpenDash,request) {
-  const isBoomlings=isBoomlingsHost(target.hostname);
+function upstreamTimeoutResponse(target,routeDiagnostics,request) {
   const body={
     error:"Gateway Timeout",
     httpStatus:http.STATUS_CODES[504],
@@ -242,8 +257,8 @@ function upstreamTimeoutResponse(target,routedThroughOpenDash,request) {
     upstreamHost:target.hostname,
     diagnostics:{
       odproxyStatus:504,
-      openDashStatus:routedThroughOpenDash?"no-http-response":"not-used",
-      boomlingsStatus:!isBoomlings?"not-applicable":routedThroughOpenDash?"unknown":"no-http-response",
+      openDashStatus:routeDiagnostics.openDashStatus,
+      boomlingsStatus:routeDiagnostics.boomlingsStatus,
     },
   };
   const headers=new Headers({
@@ -251,8 +266,8 @@ function upstreamTimeoutResponse(target,routedThroughOpenDash,request) {
     "Cache-Control":"no-store",
     "X-ODProxy-Status":"504",
     "X-ODProxy-Response-Status":"504",
-    "X-OpenDash-Status":routedThroughOpenDash?"no-http-response":"not-used",
-    "X-Boomlings-Status":!isBoomlings?"not-applicable":routedThroughOpenDash?"unknown":"no-http-response",
+    "X-OpenDash-Status":routeDiagnostics.openDashStatus,
+    "X-Boomlings-Status":routeDiagnostics.boomlingsStatus,
   });
   const origin=request.headers.get("Origin");
   if(origin&&allowedOrigin(origin)){
@@ -262,7 +277,7 @@ function upstreamTimeoutResponse(target,routedThroughOpenDash,request) {
   return new Response(JSON.stringify(body),{status:504,headers});
 }
 
-function transportErrorResponse(error,target,routedThroughOpenDash,request) {
+function transportErrorResponse(error,target,routeDiagnostics,request) {
   const rawCode=error?.closeCode??error?.code??error?.cause?.code??error?.statusCode??error?.status;
   const websocketCode=Number(rawCode);
   const websocket=websocketCode===1005;
@@ -284,8 +299,8 @@ function transportErrorResponse(error,target,routedThroughOpenDash,request) {
     upstreamHost:target.hostname,
     diagnostics:{
       odproxyStatus:502,
-      openDashStatus:routedThroughOpenDash?"no-http-response":"not-used",
-      boomlingsStatus:!isBoomlingsHost(target.hostname)?"not-applicable":routedThroughOpenDash?"unknown":"no-http-response",
+      openDashStatus:routeDiagnostics.openDashStatus,
+      boomlingsStatus:routeDiagnostics.boomlingsStatus,
     },
   };
   if(websocket)body.transportCode=1005;
@@ -296,8 +311,8 @@ function transportErrorResponse(error,target,routedThroughOpenDash,request) {
       "Cache-Control":"no-store",
       "X-ODProxy-Status":"502",
       "X-ODProxy-Response-Status":"502",
-      "X-OpenDash-Status":routedThroughOpenDash?"no-http-response":"not-used",
-      "X-Boomlings-Status":!isBoomlingsHost(target.hostname)?"not-applicable":routedThroughOpenDash?"unknown":"no-http-response",
+      "X-OpenDash-Status":routeDiagnostics.openDashStatus,
+      "X-Boomlings-Status":routeDiagnostics.boomlingsStatus,
     },
   });
   const origin=request.headers.get("Origin");
@@ -340,15 +355,20 @@ export function createProxyHandler({fetchImpl=globalThis.fetch,upstreamMode=proc
     }
     if(!METHODS.has(request.method))return errorResponse("Method is not allowed.",405,request);
     let target;try{target=resolveUpstreamUrl(request.url);}catch{return errorResponse("Upstream host is not allowed.",403,request);}
-    let body;
-    try{body=request.method==="GET"||request.method==="HEAD"?undefined:await readBody(request,MAX_BODY_BYTES,acquireBodySlot);}
-    catch(error){if(error instanceof RangeError)return errorResponse("Request body is too large.",413,request);throw error;}
+    let body,releaseBodySlot;
+    try{
+      const bodyResult=request.method==="GET"||request.method==="HEAD"?undefined:await readBody(request,MAX_BODY_BYTES,acquireBodySlot);
+      body=bodyResult?.body;
+      releaseBodySlot=bodyResult?.release;
+    }catch(error){if(error instanceof RangeError)return errorResponse("Request body is too large.",413,request);throw error;}
     const routedThroughOpenDash=usesOpenDash(upstreamMode,target);
     const timeoutController=new AbortController();
     const timeoutId=setTimeout(()=>timeoutController.abort(new DOMException("Upstream request timed out.","TimeoutError")),upstreamTimeoutMs);
     const upstreamSignal=AbortSignal.any([request.signal,timeoutController.signal]);
     try{
       const upstreamResult=await fetchRedirects(selectedFetch,target,request.method,requestHeaders(request),body,upstreamSignal,upstreamMode);
+      releaseBodySlot?.();
+      releaseBodySlot=undefined;
       const {response:upstream,routeDiagnostics,internalError}=upstreamResult;
       const headers=responseHeaders(upstream,request,{routeDiagnostics,internalError});
       const statusText=upstream.statusText||http.STATUS_CODES[upstream.status]||HTTP_ERROR_DETAILS[upstream.status]?.statusText||"";
@@ -382,9 +402,15 @@ export function createProxyHandler({fetchImpl=globalThis.fetch,upstreamMode=proc
       });
     }catch(error){
       if(request.signal.aborted||error?.name==="AbortError"&&!timeoutController.signal.aborted)throw error;
-      if(timeoutController.signal.aborted)return upstreamTimeoutResponse(target,routedThroughOpenDash,request);
-      return transportErrorResponse(error,target,routedThroughOpenDash,request);
+      const failedTarget=error?.upstreamTarget||target;
+      const routeDiagnostics=error?.routeDiagnostics||{
+        openDashStatus:routedThroughOpenDash?"no-http-response":"not-used",
+        boomlingsStatus:isBoomlingsHost(failedTarget.hostname)?routedThroughOpenDash?"unknown":"no-http-response":"not-applicable",
+      };
+      if(timeoutController.signal.aborted)return upstreamTimeoutResponse(failedTarget,routeDiagnostics,request);
+      return transportErrorResponse(error,failedTarget,routeDiagnostics,request);
     }finally{
+      releaseBodySlot?.();
       clearTimeout(timeoutId);
     }
   };

@@ -642,3 +642,64 @@ test("describes the configured timeout without hardcoding thirty seconds", async
   const body = await response.json();
   assert.equal(body.message, "The upstream did not send response headers before the configured timeout.");
 });
+
+
+test("reports the failing redirect hop when a later OpenDash request fails", async () => {
+  const handler = createProxyHandler({ upstreamMode: "opendash", fetchImpl: async url => {
+    if (url.startsWith("https://geometrydashcontent.b-cdn.net/")) return new Response(null, {
+      status: 302,
+      headers: { Location: "https://www.boomlings.com/database/getGJLevels21.php" },
+    });
+    throw Object.assign(new Error("DNS lookup failed"), { code: "ENOTFOUND" });
+  }});
+  const response = await handler(new Request(base + "geometrydashcontent.b-cdn.net/legacy/song.mp3"));
+  assert.equal(response.status, 502);
+  const body = await response.json();
+  assert.equal(body.upstreamHost, "www.boomlings.com");
+  assert.equal(body.diagnostics.openDashStatus, "no-http-response");
+  assert.equal(body.diagnostics.boomlingsStatus, "unknown");
+  assert.equal(response.headers.get("x-opendash-status"), "no-http-response");
+  assert.equal(response.headers.get("x-boomlings-status"), "unknown");
+});
+
+
+test("retains the earlier Boomlings redirect status when the next direct host fails", async () => {
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async url => {
+    if (url.startsWith("https://www.boomlings.com/")) return new Response(null, {
+      status: 302,
+      headers: { Location: "https://audio.ngfiles.com/song.mp3" },
+    });
+    throw Object.assign(new Error("DNS lookup failed"), { code: "ENOTFOUND" });
+  }});
+  const response = await handler(new Request(base + "www.boomlings.com/start.php"));
+  assert.equal(response.status, 502);
+  const body = await response.json();
+  assert.equal(body.upstreamHost, "audio.ngfiles.com");
+  assert.equal(body.diagnostics.openDashStatus, "not-used");
+  assert.equal(body.diagnostics.boomlingsStatus, "302");
+  assert.equal(response.headers.get("x-boomlings-status"), "302");
+});
+
+
+test("keeps request-body memory slots until upstream response headers arrive", async () => {
+  let upstreamStarted = 0;
+  let releaseUpstream;
+  const upstreamGate = new Promise(resolve => { releaseUpstream = resolve; });
+  const handler = createProxyHandler({
+    upstreamMode: "direct",
+    fetchImpl: async () => {
+      upstreamStarted++;
+      await upstreamGate;
+      return new Response("ok");
+    },
+  });
+  const requests = Array.from({ length: 5 }, () => handler(new Request(base + "www.boomlings.com/upload.php", {
+    method: "POST",
+    body: "payload",
+  })));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(upstreamStarted, 2);
+  releaseUpstream();
+  const responses = await Promise.all(requests);
+  assert.deepEqual(responses.map(response => response.status), [200, 200, 200, 200, 200]);
+});
