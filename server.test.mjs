@@ -77,7 +77,7 @@ test("uses OpenDash by default when no upstream mode is configured", async () =>
   assert.equal(response.status, 200);
   assert.equal(await response.text(), "-1");
 });
-\ntest("supports host-only paths and read-only GET requests", async () => {
+test("supports host-only paths and read-only GET requests", async () => {
   let captured;
   const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async (url, init) => {
     captured = { url, method: init.method };
