@@ -6,7 +6,7 @@ const MAX_BODY_BYTES = 32 * 1024 * 1024;
 const MAX_REDIRECTS = 8;
 const METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]);
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
-const ROOTS = Object.freeze(["boomlings.com","robtopgames.org","ngfiles.com","newgrounds.com","geometrydashfiles.b-cdn.net","geometrydashfiles.com","geode-sdk.org","songfilehub.com","gdmobilewrlist.com"]);
+const ROOTS = Object.freeze(["boomlings.com","robtopgames.org","ngfiles.com","newgrounds.com","geometrydashfiles.b-cdn.net","geometrydashcontent.b-cdn.net","geometrydashfiles.com","geode-sdk.org","songfilehub.com","gdmobilewrlist.com"]);
 const REQUEST_HOP = new Set(["connection","keep-alive","proxy-authenticate","proxy-authorization","te","trailer","transfer-encoding","upgrade","host","content-length","accept-encoding","origin","referer","cookie","cookie2","expect"]);
 const RESPONSE_HOP = new Set([...REQUEST_HOP,"content-encoding","set-cookie","set-cookie2"]);
 
@@ -111,6 +111,11 @@ export function createProxyHandler({fetchImpl=globalThis.fetch,upstreamMode=proc
   const selectedFetch=upstreamMode==="opendash"
     ? (url,init)=>{
         const target=new URL(url);
+        /* Keep this exact, allowlisted legacy CDN on the proxy's direct
+           upstream transport; all other hosts continue through OpenDash. */
+        if(target.hostname==="geometrydashcontent.b-cdn.net"||target.hostname.endsWith(".geometrydashcontent.b-cdn.net")){
+          return fetchImpl(target.href,init);
+        }
         const bridgeUrl="https://opendashweb.com/odproxy/"+target.hostname+target.pathname+target.search;
         const headers=new Headers(init.headers);
         headers.set("Origin","https://opendashweb.com");
