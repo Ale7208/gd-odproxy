@@ -4,11 +4,12 @@ import { Readable } from "node:stream";
 const PREFIX = "/odproxy/";
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 const MAX_REDIRECTS = 8;
+const UPSTREAM_TIMEOUT_MS = 30_000;
 const METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]);
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 const ROOTS = Object.freeze(["boomlings.com","robtopgames.org","ngfiles.com","newgrounds.com","geometrydashfiles.b-cdn.net","geometrydashcontent.b-cdn.net","geometrydashfiles.com","geode-sdk.org","songfilehub.com","gdmobilewrlist.com"]);
 const REQUEST_HOP = new Set(["connection","keep-alive","proxy-authenticate","proxy-authorization","te","trailer","transfer-encoding","upgrade","host","content-length","accept-encoding","origin","referer","cookie","cookie2","expect"]);
-const RESPONSE_HOP = new Set([...REQUEST_HOP,"content-encoding","set-cookie","set-cookie2"]);
+const RESPONSE_HOP = new Set([...REQUEST_HOP].filter(name=>name!=="content-length").concat("set-cookie","set-cookie2"));
 
 export function isAllowedHost(value) {
   let host=String(value||"").toLowerCase();
@@ -106,7 +107,7 @@ async function fetchRedirects(fetchImpl,initialUrl,method,headers,body,signal) {
     target=next;
   }
 }
-export function createProxyHandler({fetchImpl=globalThis.fetch,upstreamMode=process.env.UPSTREAM_MODE||"opendash"}={}) {
+export function createProxyHandler({fetchImpl=globalThis.fetch,upstreamMode=process.env.UPSTREAM_MODE||"opendash",upstreamTimeoutMs=UPSTREAM_TIMEOUT_MS}={}) {
   if(!["direct","opendash"].includes(upstreamMode))throw new TypeError("UPSTREAM_MODE must be direct or opendash");
   const selectedFetch=upstreamMode==="opendash"
     ? (url,init)=>{
@@ -138,11 +139,14 @@ export function createProxyHandler({fetchImpl=globalThis.fetch,upstreamMode=proc
     let body;
     try{body=request.method==="GET"||request.method==="HEAD"?undefined:await readBody(request);}
     catch(error){if(error instanceof RangeError)return errorResponse("Request body is too large.",413,request);throw error;}
+    const timeoutSignal=AbortSignal.timeout(upstreamTimeoutMs);
+    const upstreamSignal=AbortSignal.any([request.signal,timeoutSignal]);
     try{
-      const upstream=await fetchRedirects(selectedFetch,target,request.method,requestHeaders(request),body,request.signal);
+      const upstream=await fetchRedirects(selectedFetch,target,request.method,requestHeaders(request),body,upstreamSignal);
       return new Response([204,205,304].includes(upstream.status)?null:upstream.body,{status:upstream.status,statusText:upstream.statusText,headers:responseHeaders(upstream,request)});
     }catch(error){
-      if(request.signal.aborted||error?.name==="AbortError")throw error;
+      if(request.signal.aborted||error?.name==="AbortError"&&!timeoutSignal.aborted)throw error;
+      if(timeoutSignal.aborted)return errorResponse("Upstream request timed out.",504,request);
       return errorResponse("Upstream request failed.",502,request);
     }
   };
