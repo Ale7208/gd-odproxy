@@ -35,7 +35,9 @@ The proxy accepts these domains and their subdomains: `boomlings.com`, `robtopga
 
 Browser origins are restricted to `gd-webport.pages.dev` and its subdomains, plus localhost for development. Browser cookies and hop-by-hop headers are not forwarded. Request bodies are limited to 32 MiB. The 30-second upstream timeout applies only until response headers arrive; downloads and audio streams are allowed to finish afterward, while client-disconnect cancellation remains active. Byte-range requests and partial-content responses are forwarded for media seeking and resumable downloads.
 
-Upstream HTTP statuses are preserved, including common gateway-specific statuses (520–527, 598, and 599). Error responses include an `X-Proxy-Error-Description` header, exposed to approved browser origins. Network and TLS failures return a JSON error with a category, stable error code, explanation, and upstream hostname. WebSocket close code `1005` is identified as a transport code—not an HTTP status—and reported separately.
+Upstream HTTP statuses are preserved, including common gateway-specific statuses (520–527, 598, and 599). Error responses include an `X-Proxy-Error-Description` header, exposed to approved browser origins. Network, TLS, and upstream-timeout failures return structured JSON errors with a category, stable error code, explanation, and upstream hostname. WebSocket close code `1005` is identified as a transport code—not an HTTP status—and reported separately. ODProxy-generated redirect errors are identified separately from statuses returned by the next hop.
+
+When a browser opens a proxied URL directly and the response is an HTTP error, ODProxy returns a JSON diagnostic report instead of the upstream error body. It shows the ODProxy, OpenDash, and (when verifiable) Boomlings status. Normal API requests retain the original upstream response body.
 
 Every proxied response includes diagnostic headers:
 - `X-ODProxy-Status`: `200` means ODProxy successfully received an HTTP response from its configured next hop; local failures use their own status (for example, `502` or `504`).

@@ -50,6 +50,9 @@ function isBoomlingsHost(hostname) {
 function usesOpenDash(upstreamMode,target) {
   return upstreamMode==="opendash"&&!isDirectContentCdn(target.hostname);
 }
+function diagnosticStatus(value) {
+  return /^\d{3}$/.test(value||"")?Number(value):value;
+}
 function allowedOrigin(origin) {
   if(!origin||origin==="null")return true;
   try {
@@ -103,19 +106,35 @@ function responseHeaders(response,request,{upstreamMode,target}) {
     h.delete("content-length");
   }
   const origin=request.headers.get("Origin");
-  if(response.status>=400){
-    const statusText=response.statusText||http.STATUS_CODES[response.status]||HTTP_ERROR_DETAILS[response.status]?.statusText||"Upstream HTTP error";
-    h.set("X-Proxy-Error-Description",HTTP_ERROR_DETAILS[response.status]?.message||`The upstream returned HTTP ${response.status} (${statusText}).`);
-  }
-  h.set("X-ODProxy-Status","200");
-  h.set("X-ODProxy-Response-Status",String(response.status));
-  h.set("X-OpenDash-Status",usesOpenDash(upstreamMode,target)?String(response.status):"not-used");
+  const internalError=h.get("X-ODProxy-Internal-Error");
+  const nextHopStatus=h.get("X-ODProxy-Next-Hop-Status");
+  h.delete("X-ODProxy-Internal-Error");
+  h.delete("X-ODProxy-Next-Hop-Status");
+  const routedThroughOpenDash=usesOpenDash(upstreamMode,target);
   const isBoomlings=isBoomlingsHost(target.hostname);
-  const reportedBoomlingsStatus=response.headers.get("X-Boomlings-Status");
-  const validReportedStatus=reportedBoomlingsStatus&&/^([1-5][0-9]{2})$/.test(reportedBoomlingsStatus);
-  h.set("X-Boomlings-Status",isBoomlings
-    ?upstreamMode==="direct"?String(response.status):validReportedStatus?reportedBoomlingsStatus:"not-reported"
-    :"not-applicable");
+  if(internalError){
+    const descriptions={
+      redirect_target_not_allowed:"ODProxy blocked an upstream redirect to a host outside its allowlist.",
+      redirect_limit_exceeded:"ODProxy stopped the request after exceeding the upstream redirect limit.",
+    };
+    h.set("X-Proxy-Error-Description",descriptions[internalError]||"ODProxy generated an upstream routing error.");
+    h.set("X-ODProxy-Status",String(response.status));
+    h.set("X-OpenDash-Status",routedThroughOpenDash?nextHopStatus||"unknown":"not-used");
+    h.set("X-Boomlings-Status",!isBoomlings?"not-applicable":routedThroughOpenDash?"not-reported":nextHopStatus||"no-http-response");
+  }else{
+    if(response.status>=400){
+      const statusText=response.statusText||http.STATUS_CODES[response.status]||HTTP_ERROR_DETAILS[response.status]?.statusText||"Upstream HTTP error";
+      h.set("X-Proxy-Error-Description",HTTP_ERROR_DETAILS[response.status]?.message||`The upstream returned HTTP ${response.status} (${statusText}).`);
+    }
+    h.set("X-ODProxy-Status","200");
+    h.set("X-OpenDash-Status",routedThroughOpenDash?String(response.status):"not-used");
+    const reportedBoomlingsStatus=response.headers.get("X-Boomlings-Status");
+    const validReportedStatus=reportedBoomlingsStatus&&/^([1-5][0-9]{2})$/.test(reportedBoomlingsStatus);
+    h.set("X-Boomlings-Status",isBoomlings
+      ?upstreamMode==="direct"?String(response.status):validReportedStatus?reportedBoomlingsStatus:"not-reported"
+      :"not-applicable");
+  }
+  h.set("X-ODProxy-Response-Status",String(response.status));
   if(origin&&allowedOrigin(origin)){
     h.set("Access-Control-Allow-Origin","*");
     h.set("Access-Control-Expose-Headers","Content-Type, Content-Length, Location, X-Proxy-Error-Description, X-ODProxy-Status, X-ODProxy-Response-Status, X-OpenDash-Status, X-Boomlings-Status");
@@ -142,10 +161,20 @@ async function fetchRedirects(fetchImpl,initialUrl,method,headers,body,signal) {
     const response=await fetchImpl(target.href,{method:currentMethod,headers:currentHeaders,body:currentMethod==="GET"||currentMethod==="HEAD"?undefined:currentBody,redirect:"manual",signal});
     const location=response.headers.get("Location");
     if(!REDIRECTS.has(response.status)||!location)return response;
-    if(redirects>=MAX_REDIRECTS){try{await response.body?.cancel();}catch{}return new Response("Too many upstream redirects.",{status:508});}
+    if(redirects>=MAX_REDIRECTS){
+      try{await response.body?.cancel();}catch{}
+      return new Response("Too many upstream redirects.",{status:508,headers:{
+        "X-ODProxy-Internal-Error":"redirect_limit_exceeded",
+        "X-ODProxy-Next-Hop-Status":String(response.status),
+      }});
+    }
     const next=new URL(location,target);
     if(next.protocol!=="https:"||next.username||next.password||next.port||!isAllowedHost(next.hostname)){
-      try{await response.body?.cancel();}catch{}return new Response("Upstream redirect target is not allowed.",{status:502});
+      try{await response.body?.cancel();}catch{}
+      return new Response("Upstream redirect target is not allowed.",{status:502,headers:{
+        "X-ODProxy-Internal-Error":"redirect_target_not_allowed",
+        "X-ODProxy-Next-Hop-Status":String(response.status),
+      }});
     }
     if(next.origin!==target.origin){for(const name of [...currentHeaders.keys()])if(/^(authorization|proxy-authorization|cookie2?)$|(?:auth|token|secret|api[-_]?key|session|csrf|xsrf|credential|password)/i.test(name))currentHeaders.delete(name);}
     if(response.status===303||((response.status===301||response.status===302)&&currentMethod==="POST")){
@@ -171,6 +200,39 @@ const TRANSPORT_ERRORS = Object.freeze({
   DEPTH_ZERO_SELF_SIGNED_CERT: ["TLS_SELF_SIGNED_CERTIFICATE", "The upstream uses an untrusted self-signed TLS certificate."],
   UNABLE_TO_VERIFY_LEAF_SIGNATURE: ["TLS_CERTIFICATE_UNTRUSTED", "The upstream TLS certificate chain could not be verified."],
 });
+
+function upstreamTimeoutResponse(target,routedThroughOpenDash,request) {
+  const isBoomlings=isBoomlingsHost(target.hostname);
+  const body={
+    error:"Gateway Timeout",
+    httpStatus:http.STATUS_CODES[504],
+    status:504,
+    category:"timeout",
+    code:"UPSTREAM_TIMEOUT",
+    message:"The upstream did not send response headers within 30 seconds.",
+    details:"ODProxy stopped waiting for the configured upstream. The response body was not received.",
+    upstreamHost:target.hostname,
+    diagnostics:{
+      odproxyStatus:504,
+      openDashStatus:routedThroughOpenDash?"no-http-response":"not-used",
+      boomlingsStatus:!isBoomlings?"not-applicable":routedThroughOpenDash?"unknown":"no-http-response",
+    },
+  };
+  const headers=new Headers({
+    "Content-Type":"application/json; charset=utf-8",
+    "Cache-Control":"no-store",
+    "X-ODProxy-Status":"504",
+    "X-ODProxy-Response-Status":"504",
+    "X-OpenDash-Status":routedThroughOpenDash?"no-http-response":"not-used",
+    "X-Boomlings-Status":!isBoomlings?"not-applicable":routedThroughOpenDash?"unknown":"no-http-response",
+  });
+  const origin=request.headers.get("Origin");
+  if(origin&&allowedOrigin(origin)){
+    headers.set("Access-Control-Allow-Origin","*");
+    headers.set("Access-Control-Expose-Headers","X-ODProxy-Status, X-ODProxy-Response-Status, X-OpenDash-Status, X-Boomlings-Status");
+  }
+  return new Response(JSON.stringify(body),{status:504,headers});
+}
 
 function transportErrorResponse(error,target,routedThroughOpenDash,request) {
   const rawCode=error?.closeCode??error?.code??error?.cause?.code??error?.statusCode??error?.status;
@@ -274,9 +336,14 @@ export function createProxyHandler({fetchImpl=globalThis.fetch,upstreamMode=proc
           error:headers.get("X-Proxy-Error-Description"),
           requestedHost:target.hostname,
           layers:{
-            odproxy:{status:200,result:"ODProxy received an HTTP response from its next hop."},
-            opendash:{status:headers.get("X-OpenDash-Status")},
-            boomlings:{status:isBoomlings?boomlingsStatus:"not-applicable"},
+            odproxy:{
+              status:diagnosticStatus(headers.get("X-ODProxy-Status")),
+              result:headers.get("X-ODProxy-Status")==="200"
+                ?"ODProxy received an HTTP response from its next hop."
+                :"ODProxy generated this error while processing the upstream response.",
+            },
+            opendash:{status:diagnosticStatus(headers.get("X-OpenDash-Status"))},
+            boomlings:{status:diagnosticStatus(isBoomlings?boomlingsStatus:"not-applicable")},
           },
           returnedResponse:{status:upstream.status,statusText},
         };
@@ -290,10 +357,7 @@ export function createProxyHandler({fetchImpl=globalThis.fetch,upstreamMode=proc
       });
     }catch(error){
       if(request.signal.aborted||error?.name==="AbortError"&&!timeoutController.signal.aborted)throw error;
-      if(timeoutController.signal.aborted)return errorResponse("Upstream request timed out.",504,request,true,{
-        openDashStatus:routedThroughOpenDash?"no-http-response":"not-used",
-        boomlingsStatus:!isBoomlingsHost(target.hostname)?"not-applicable":routedThroughOpenDash?"unknown":"no-http-response",
-      });
+      if(timeoutController.signal.aborted)return upstreamTimeoutResponse(target,routedThroughOpenDash,request);
       return transportErrorResponse(error,target,routedThroughOpenDash,request);
     }finally{
       clearTimeout(timeoutId);

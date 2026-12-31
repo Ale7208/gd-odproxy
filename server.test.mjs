@@ -40,9 +40,18 @@ test("returns 504 when the upstream exceeds the configured timeout", async () =>
       init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
     }),
   });
-  const response = await handler(new Request(base + "www.boomlings.com/database/getGJLevels21.php"));
+  const response = await handler(new Request(base + "www.boomlings.com/database/getGJLevels21.php", {
+    headers: { Origin: "https://gd-webport.pages.dev" },
+  }));
   assert.equal(response.status, 504);
-  assert.match(await response.text(), /timed out/i);
+  const body = await response.json();
+  assert.equal(body.code, "UPSTREAM_TIMEOUT");
+  assert.equal(body.category, "timeout");
+  assert.equal(body.diagnostics.odproxyStatus, 504);
+  assert.equal(body.diagnostics.openDashStatus, "not-used");
+  assert.equal(body.diagnostics.boomlingsStatus, "no-http-response");
+  assert.equal(response.headers.get("x-odproxy-status"), "504");
+  assert.equal(response.headers.get("access-control-allow-origin"), "*");
 });
 
 test("removes stale compression metadata when fetch returns a decoded body", async () => {
@@ -120,8 +129,11 @@ test("reports detailed DNS transport errors", async () => {
   const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () => {
     throw Object.assign(new Error("lookup failed"), { code: "ENOTFOUND" });
   } });
-  const response = await handler(new Request(base + "www.boomlings.com/database/getGJLevels21.php"));
+  const response = await handler(new Request(base + "www.boomlings.com/database/getGJLevels21.php", {
+    headers: { Origin: "https://gd-webport.pages.dev" },
+  }));
   assert.equal(response.status, 502);
+  assert.equal(response.headers.get("access-control-allow-origin"), "*");
   const body = await response.json();
   assert.equal(body.code, "DNS_LOOKUP_FAILED");
   assert.equal(body.details, "The upstream hostname could not be resolved.");
@@ -218,7 +230,7 @@ test("shows a readable layer-by-layer report when an error URL is opened in a br
   assert.equal(response.status, 502);
   const body = await response.json();
   assert.equal(body.layers.odproxy.status, 200);
-  assert.equal(body.layers.opendash.status, "502");
+  assert.equal(body.layers.opendash.status, 502);
   assert.equal(body.layers.boomlings.status, "not-reported");
   assert.equal(body.returnedResponse.status, 502);
   assert.equal(response.headers.get("content-type"), "application/json; charset=utf-8");
@@ -320,13 +332,58 @@ test("follows redirects only within the allowed host list", async () => {
   assert.equal(calls[1].method, "GET");
 });
 
-test("blocks redirects to unapproved hosts", async () => {
+test("labels blocked redirects as ODProxy-generated and preserves the actual next-hop status", async () => {
   const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () =>
     new Response(null, { status: 302, headers: { Location: "https://attacker.example/collect" } })
   });
   const response = await handler(new Request(base + "www.boomlings.com/start.php"));
   assert.equal(response.status, 502);
+  assert.equal(response.headers.get("x-odproxy-status"), "502");
+  assert.equal(response.headers.get("x-odproxy-response-status"), "502");
+  assert.equal(response.headers.get("x-opendash-status"), "not-used");
+  assert.equal(response.headers.get("x-boomlings-status"), "302");
+  assert.equal(response.headers.get("x-proxy-error-description"), "ODProxy blocked an upstream redirect to a host outside its allowlist.");
   assert.match(await response.text(), /redirect target is not allowed/i);
+});
+
+test("does not attribute a blocked OpenDash redirect error to Boomlings", async () => {
+  const handler = createProxyHandler({ upstreamMode: "opendash", fetchImpl: async () =>
+    new Response(null, { status: 302, headers: { Location: "https://attacker.example/collect" } })
+  });
+  const response = await handler(new Request(base + "www.boomlings.com/start.php"));
+  assert.equal(response.status, 502);
+  assert.equal(response.headers.get("x-odproxy-status"), "502");
+  assert.equal(response.headers.get("x-opendash-status"), "302");
+  assert.equal(response.headers.get("x-boomlings-status"), "not-reported");
+  assert.equal(response.headers.get("x-proxy-error-description"), "ODProxy blocked an upstream redirect to a host outside its allowlist.");
+});
+
+test("browser diagnostics identify locally generated redirect failures", async () => {
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () =>
+    new Response(null, { status: 302, headers: { Location: "https://attacker.example/collect" } })
+  });
+  const response = await handler(new Request(base + "www.boomlings.com/start.php", {
+    headers: { Accept: "text/html" },
+  }));
+  const body = await response.json();
+  assert.equal(body.layers.odproxy.status, 502);
+  assert.match(body.layers.odproxy.result, /generated this error/i);
+  assert.equal(body.layers.opendash.status, "not-used");
+  assert.equal(body.layers.boomlings.status, 302);
+});
+
+test("labels redirect-limit responses as generated by ODProxy", async () => {
+  let calls=0;
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () => {
+    calls++;
+    return new Response(null, { status: 302, headers: { Location: "/next" } });
+  } });
+  const response = await handler(new Request(base + "www.boomlings.com/start.php"));
+  assert.equal(calls, 9);
+  assert.equal(response.status, 508);
+  assert.equal(response.headers.get("x-odproxy-status"), "508");
+  assert.equal(response.headers.get("x-boomlings-status"), "302");
+  assert.equal(response.headers.get("x-proxy-error-description"), "ODProxy stopped the request after exceeding the upstream redirect limit.");
 });
 
 test("does not forward browser cookies or origin headers upstream", async () => {
