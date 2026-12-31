@@ -27,7 +27,7 @@ Set `UPSTREAM_MODE` to select the upstream transport:
 UPSTREAM_MODE=direct PORT=10000 npm start
 ```
 
-Opening the base URL (`/`) directly reports the service status as JSON, for example `{"status":"online","service":"gd-odproxy","health":"/healthz"}`. The `/healthz` endpoint is also available for health checks. Proxy requests use `/odproxy/<approved-host>/<path>?<query>`.
+The `/healthz` endpoint is available for health checks. Proxy requests use `/odproxy/<approved-host>/<path>?<query>`.
 
 ## Allowed upstream domains
 
