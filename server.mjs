@@ -41,6 +41,15 @@ export function resolveUpstreamUrl(requestUrl) {
   if(target.protocol!=="https:"||target.username||target.password||target.port||target.hostname!==host)throw new TypeError("Invalid upstream authority");
   return target;
 }
+function isDirectContentCdn(hostname) {
+  return hostname==="geometrydashcontent.b-cdn.net"||hostname.endsWith(".geometrydashcontent.b-cdn.net");
+}
+function isBoomlingsHost(hostname) {
+  return hostname==="boomlings.com"||hostname.endsWith(".boomlings.com");
+}
+function usesOpenDash(upstreamMode,target) {
+  return upstreamMode==="opendash"&&!isDirectContentCdn(target.hostname);
+}
 function allowedOrigin(origin) {
   if(!origin||origin==="null")return true;
   try {
@@ -49,14 +58,24 @@ function allowedOrigin(origin) {
     return (u.protocol==="https:"&&pages)||local;
   } catch { return false; }
 }
-function errorResponse(message,status,request,allowCors=true) {
-  const headers=new Headers({"Content-Type":"text/plain; charset=utf-8","Cache-Control":"no-store"});
+function errorResponse(message,status,request,allowCors=true,diagnostics={}) {
+  const headers=new Headers({
+    "Content-Type":"text/plain; charset=utf-8",
+    "Cache-Control":"no-store",
+    "X-ODProxy-Status":String(status),
+    "X-ODProxy-Response-Status":String(status),
+    "X-OpenDash-Status":diagnostics.openDashStatus||"not-reached",
+    "X-Boomlings-Status":diagnostics.boomlingsStatus||"not-reached",
+  });
   const origin=request.headers.get("Origin");
-  if(allowCors&&origin&&allowedOrigin(origin))headers.set("Access-Control-Allow-Origin","*");
+  if(allowCors&&origin&&allowedOrigin(origin)){
+    headers.set("Access-Control-Allow-Origin","*");
+    headers.set("Access-Control-Expose-Headers","X-ODProxy-Status, X-ODProxy-Response-Status, X-OpenDash-Status, X-Boomlings-Status");
+  }
   return new Response(message,{status,headers});
 }
 function corsHeaders(request) {
-  const h=new Headers({"Access-Control-Allow-Origin":"*","Access-Control-Allow-Methods":[...METHODS,"OPTIONS"].join(", "),"Access-Control-Max-Age":"86400","Access-Control-Expose-Headers":"Content-Type, Content-Length, Location","Cache-Control":"no-store"});
+  const h=new Headers({"Access-Control-Allow-Origin":"*","Access-Control-Allow-Methods":[...METHODS,"OPTIONS"].join(", "),"Access-Control-Max-Age":"86400","Access-Control-Expose-Headers":"Content-Type, Content-Length, Location, X-Proxy-Error-Description, X-ODProxy-Status, X-ODProxy-Response-Status, X-OpenDash-Status, X-Boomlings-Status","Cache-Control":"no-store"});
   const requested=request.headers.get("Access-Control-Request-Headers");
   if(requested){
     const names=requested.split(",").map(x=>x.trim().toLowerCase());
@@ -73,7 +92,7 @@ function requestHeaders(request) {
   }
   return h;
 }
-function responseHeaders(response,request) {
+function responseHeaders(response,request,{upstreamMode,target}) {
   const h=new Headers(response.headers);
   for(const name of [...h.keys()]){
     const lower=name.toLowerCase();
@@ -88,9 +107,18 @@ function responseHeaders(response,request) {
     const statusText=response.statusText||http.STATUS_CODES[response.status]||HTTP_ERROR_DETAILS[response.status]?.statusText||"Upstream HTTP error";
     h.set("X-Proxy-Error-Description",HTTP_ERROR_DETAILS[response.status]?.message||`The upstream returned HTTP ${response.status} (${statusText}).`);
   }
+  h.set("X-ODProxy-Status","200");
+  h.set("X-ODProxy-Response-Status",String(response.status));
+  h.set("X-OpenDash-Status",usesOpenDash(upstreamMode,target)?String(response.status):"not-used");
+  const isBoomlings=isBoomlingsHost(target.hostname);
+  const reportedBoomlingsStatus=response.headers.get("X-Boomlings-Status");
+  const validReportedStatus=reportedBoomlingsStatus&&/^([1-5][0-9]{2})$/.test(reportedBoomlingsStatus);
+  h.set("X-Boomlings-Status",isBoomlings
+    ?upstreamMode==="direct"?String(response.status):validReportedStatus?reportedBoomlingsStatus:"not-reported"
+    :"not-applicable");
   if(origin&&allowedOrigin(origin)){
     h.set("Access-Control-Allow-Origin","*");
-    h.set("Access-Control-Expose-Headers","Content-Type, Content-Length, Location, X-Proxy-Error-Description");
+    h.set("Access-Control-Expose-Headers","Content-Type, Content-Length, Location, X-Proxy-Error-Description, X-ODProxy-Status, X-ODProxy-Response-Status, X-OpenDash-Status, X-Boomlings-Status");
   }
   h.set("Cache-Control","no-store");
   return h;
@@ -144,7 +172,7 @@ const TRANSPORT_ERRORS = Object.freeze({
   UNABLE_TO_VERIFY_LEAF_SIGNATURE: ["TLS_CERTIFICATE_UNTRUSTED", "The upstream TLS certificate chain could not be verified."],
 });
 
-function transportErrorResponse(error,target) {
+function transportErrorResponse(error,target,routedThroughOpenDash,request) {
   const rawCode=error?.closeCode??error?.code??error?.cause?.code??error?.statusCode??error?.status;
   const websocketCode=Number(rawCode);
   const websocket=websocketCode===1005;
@@ -164,12 +192,32 @@ function transportErrorResponse(error,target) {
         ?String(error?.cause?.message??error?.message??mapped[1]).replace(/https?:\/\/[^\s]+/g,"[upstream URL]").slice(0,240)
         :mapped[1],
     upstreamHost:target.hostname,
+    diagnostics:{
+      odproxyStatus:502,
+      openDashStatus:routedThroughOpenDash?"no-http-response":"not-used",
+      boomlingsStatus:!isBoomlingsHost(target.hostname)?"not-applicable":routedThroughOpenDash?"unknown":"no-http-response",
+    },
   };
   if(websocket)body.transportCode=1005;
-  return new Response(JSON.stringify(body),{
+  const response=new Response(JSON.stringify(body),{
     status:502,
-    headers:{"Content-Type":"application/json; charset=utf-8","Cache-Control":"no-store"},
+    headers:{
+      "Content-Type":"application/json; charset=utf-8",
+      "Cache-Control":"no-store",
+      "X-ODProxy-Status":"502",
+      "X-ODProxy-Response-Status":"502",
+      "X-OpenDash-Status":routedThroughOpenDash?"no-http-response":"not-used",
+      "X-Boomlings-Status":!isBoomlingsHost(target.hostname)?"not-applicable":routedThroughOpenDash?"unknown":"no-http-response",
+    },
   });
+  const origin=request.headers.get("Origin");
+  if(origin&&allowedOrigin(origin)){
+    const headers=new Headers(response.headers);
+    headers.set("Access-Control-Allow-Origin","*");
+    headers.set("Access-Control-Expose-Headers","X-ODProxy-Status, X-ODProxy-Response-Status, X-OpenDash-Status, X-Boomlings-Status");
+    return new Response(response.body,{status:response.status,headers});
+  }
+  return response;
 }
 
 export function createProxyHandler({fetchImpl=globalThis.fetch,upstreamMode=process.env.UPSTREAM_MODE||"opendash",upstreamTimeoutMs=UPSTREAM_TIMEOUT_MS}={}) {
@@ -179,7 +227,7 @@ export function createProxyHandler({fetchImpl=globalThis.fetch,upstreamMode=proc
         const target=new URL(url);
         /* Keep this exact, allowlisted legacy CDN on the proxy's direct
            upstream transport; all other hosts continue through OpenDash. */
-        if(target.hostname==="geometrydashcontent.b-cdn.net"||target.hostname.endsWith(".geometrydashcontent.b-cdn.net")){
+        if(isDirectContentCdn(target.hostname)){
           return fetchImpl(target.href,init);
         }
         const bridgeUrl="https://opendashweb.com/odproxy/"+target.hostname+target.pathname+target.search;
@@ -211,20 +259,42 @@ export function createProxyHandler({fetchImpl=globalThis.fetch,upstreamMode=proc
     let body;
     try{body=request.method==="GET"||request.method==="HEAD"?undefined:await readBody(request);}
     catch(error){if(error instanceof RangeError)return errorResponse("Request body is too large.",413,request);throw error;}
+    const routedThroughOpenDash=usesOpenDash(upstreamMode,target);
     const timeoutController=new AbortController();
     const timeoutId=setTimeout(()=>timeoutController.abort(new DOMException("Upstream request timed out.","TimeoutError")),upstreamTimeoutMs);
     const upstreamSignal=AbortSignal.any([request.signal,timeoutController.signal]);
     try{
       const upstream=await fetchRedirects(selectedFetch,target,request.method,requestHeaders(request),body,upstreamSignal);
+      const headers=responseHeaders(upstream,request,{upstreamMode,target});
+      const statusText=upstream.statusText||http.STATUS_CODES[upstream.status]||HTTP_ERROR_DETAILS[upstream.status]?.statusText||"";
+      if(upstream.status>=400&&/text\/html/i.test(request.headers.get("Accept")||"")){
+        const isBoomlings=isBoomlingsHost(target.hostname);
+        const boomlingsStatus=headers.get("X-Boomlings-Status");
+        const diagnostics={
+          error:headers.get("X-Proxy-Error-Description"),
+          requestedHost:target.hostname,
+          layers:{
+            odproxy:{status:200,result:"ODProxy received an HTTP response from its next hop."},
+            opendash:{status:headers.get("X-OpenDash-Status")},
+            boomlings:{status:isBoomlings?boomlingsStatus:"not-applicable"},
+          },
+          returnedResponse:{status:upstream.status,statusText},
+        };
+        headers.set("Content-Type","application/json; charset=utf-8");
+        return new Response(JSON.stringify(diagnostics,null,2),{status:upstream.status,statusText,headers});
+      }
       return new Response([204,205,304].includes(upstream.status)?null:upstream.body,{
         status:upstream.status,
-        statusText:upstream.statusText||http.STATUS_CODES[upstream.status]||HTTP_ERROR_DETAILS[upstream.status]?.statusText||"",
-        headers:responseHeaders(upstream,request),
+        statusText,
+        headers,
       });
     }catch(error){
       if(request.signal.aborted||error?.name==="AbortError"&&!timeoutController.signal.aborted)throw error;
-      if(timeoutController.signal.aborted)return errorResponse("Upstream request timed out.",504,request);
-      return transportErrorResponse(error,target);
+      if(timeoutController.signal.aborted)return errorResponse("Upstream request timed out.",504,request,true,{
+        openDashStatus:routedThroughOpenDash?"no-http-response":"not-used",
+        boomlingsStatus:!isBoomlingsHost(target.hostname)?"not-applicable":routedThroughOpenDash?"unknown":"no-http-response",
+      });
+      return transportErrorResponse(error,target,routedThroughOpenDash,request);
     }finally{
       clearTimeout(timeoutId);
     }

@@ -126,6 +126,9 @@ test("reports detailed DNS transport errors", async () => {
   assert.equal(body.code, "DNS_LOOKUP_FAILED");
   assert.equal(body.details, "The upstream hostname could not be resolved.");
   assert.equal(body.httpStatus, "Bad Gateway");
+  assert.equal(body.diagnostics.odproxyStatus, 502);
+  assert.equal(body.diagnostics.openDashStatus, "not-used");
+  assert.equal(body.diagnostics.boomlingsStatus, "no-http-response");
 });
 
 test("recognizes WebSocket close code 1005 as a transport code, not HTTP", async () => {
@@ -176,9 +179,50 @@ test("routes approved requests through OpenDash when configured as the upstream"
   assert.equal(captured.referer, "https://opendashweb.com/");
   assert.equal(captured.method, "POST");
   assert.equal(response.status, 200);
+  assert.equal(response.headers.get("x-odproxy-status"), "200");
+  assert.equal(response.headers.get("x-odproxy-response-status"), "200");
+  assert.equal(response.headers.get("x-opendash-status"), "200");
+  assert.equal(response.headers.get("x-boomlings-status"), "not-reported");
   assert.equal(await response.text(), "-1");
 });
 
+test("reports Boomlings status only when OpenDash explicitly supplies it", async () => {
+  const handler = createProxyHandler({ upstreamMode: "opendash", fetchImpl: async () => new Response("OpenDash error", {
+    status: 502,
+    headers: { "X-Boomlings-Status": "403" },
+  }) });
+  const response = await handler(new Request(base + "www.boomlings.com/database/getGJLevels21.php", {
+    headers: { Origin: "https://gd-webport.pages.dev" },
+  }));
+  assert.equal(response.status, 502);
+  assert.equal(response.headers.get("x-odproxy-status"), "200");
+  assert.equal(response.headers.get("x-odproxy-response-status"), "502");
+  assert.equal(response.headers.get("x-opendash-status"), "502");
+  assert.equal(response.headers.get("x-boomlings-status"), "403");
+  assert.match(response.headers.get("access-control-expose-headers"), /X-Boomlings-Status/i);
+});
+
+test("marks Boomlings status as not reported when OpenDash omits it", async () => {
+  const handler = createProxyHandler({ upstreamMode: "opendash", fetchImpl: async () => new Response("OpenDash error", { status: 502 }) });
+  const response = await handler(new Request(base + "www.boomlings.com/database/getGJLevels21.php"));
+  assert.equal(response.headers.get("x-odproxy-status"), "200");
+  assert.equal(response.headers.get("x-opendash-status"), "502");
+  assert.equal(response.headers.get("x-boomlings-status"), "not-reported");
+});
+
+test("shows a readable layer-by-layer report when an error URL is opened in a browser", async () => {
+  const handler = createProxyHandler({ upstreamMode: "opendash", fetchImpl: async () => new Response("OpenDash gateway error", { status: 502 }) });
+  const response = await handler(new Request(base + "www.boomlings.com/database/getGJLevels21.php", {
+    headers: { Accept: "text/html" },
+  }));
+  assert.equal(response.status, 502);
+  const body = await response.json();
+  assert.equal(body.layers.odproxy.status, 200);
+  assert.equal(body.layers.opendash.status, "502");
+  assert.equal(body.layers.boomlings.status, "not-reported");
+  assert.equal(body.returnedResponse.status, 502);
+  assert.equal(response.headers.get("content-type"), "application/json; charset=utf-8");
+});
 
 test("routes the legacy Geometry Dash content CDN directly when OpenDash is the configured upstream", async () => {
   let captured;
@@ -191,6 +235,8 @@ test("routes the legacy Geometry Dash content CDN directly when OpenDash is the 
   assert.equal(captured.method, "GET");
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("content-type"), "audio/mpeg");
+  assert.equal(response.headers.get("x-opendash-status"), "not-used");
+  assert.equal(response.headers.get("x-boomlings-status"), "not-applicable");
   assert.equal(await response.text(), "legacy audio");
 });
 
@@ -319,6 +365,10 @@ test("preserves standard and gateway-specific HTTP errors with readable descript
     }) });
     const response = await handler(new Request(base + "www.boomlings.com/"));
     assert.equal(response.status, status);
+    assert.equal(response.headers.get("x-odproxy-status"), "200");
+    assert.equal(response.headers.get("x-odproxy-response-status"), String(status));
+    assert.equal(response.headers.get("x-opendash-status"), "not-used");
+    assert.equal(response.headers.get("x-boomlings-status"), String(status));
     assert.equal(response.headers.get("x-proxy-error-description"), description, String(status));
     assert.equal(response.headers.get("x-upstream"), "yes");
     assert.equal(response.headers.get("set-cookie"), null);

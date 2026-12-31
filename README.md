@@ -37,6 +37,14 @@ Browser origins are restricted to `gd-webport.pages.dev` and its subdomains, plu
 
 Upstream HTTP statuses are preserved, including common gateway-specific statuses (520–527, 598, and 599). Error responses include an `X-Proxy-Error-Description` header, exposed to approved browser origins. Network and TLS failures return a JSON error with a category, stable error code, explanation, and upstream hostname. WebSocket close code `1005` is identified as a transport code—not an HTTP status—and reported separately.
 
+Every proxied response includes diagnostic headers:
+- `X-ODProxy-Status`: `200` means ODProxy successfully received an HTTP response from its configured next hop; local failures use their own status (for example, `502` or `504`).
+- `X-ODProxy-Response-Status`: the HTTP status ODProxy returns to the client.
+- `X-OpenDash-Status`: the HTTP status received from OpenDash, or `not-used` in direct mode.
+- `X-Boomlings-Status`: the actual Boomlings status in direct mode, or a status explicitly reported by OpenDash. If OpenDash does not expose it, the value is `not-reported`; ODProxy never guesses it.
+
+Example: `X-ODProxy-Status: 200`, `X-OpenDash-Status: 502`, `X-Boomlings-Status: not-reported` means ODProxy reached OpenDash, but OpenDash returned an error and did not report Boomlings' status. These headers are exposed to approved browser origins.
+
 ## Docker
 
 ```sh
