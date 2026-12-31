@@ -6,7 +6,7 @@ import http from "node:http";
 const base = "https://gd-webport-proxy.example/odproxy/";
 
 test("health endpoint responds without contacting an upstream", async () => {
-  const handler = createProxyHandler({ fetchImpl: async () => { throw new Error("unexpected fetch"); } });
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () => { throw new Error("unexpected fetch"); } });
   const response = await handler(new Request("https://proxy.example/healthz"));
   assert.equal(response.status, 200);
   assert.equal(await response.text(), "ok");
@@ -14,7 +14,7 @@ test("health endpoint responds without contacting an upstream", async () => {
 
 test("maps OpenDash-style routes and preserves query, method, body and content type", async () => {
   let captured;
-  const handler = createProxyHandler({ fetchImpl: async (url, init) => {
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async (url, init) => {
     captured = { url, method: init.method, body: init.body, contentType: init.headers.get("content-type") };
     return new Response("-1", { status: 200, headers: { "Content-Type": "text/plain" } });
   }});
@@ -51,9 +51,21 @@ test("routes approved requests through OpenDash when configured as the upstream"
   assert.equal(await response.text(), "-1");
 });
 
-test("supports host-only paths and read-only GET requests", async () => {
+
+test("uses OpenDash by default when no upstream mode is configured", async () => {
+  let capturedUrl;
+  const handler = createProxyHandler({ fetchImpl: async (url) => {
+    capturedUrl = url;
+    return new Response("-1", { status: 200 });
+  }});
+  const response = await handler(new Request(base + "www.boomlings.com/database/getGJLevels21.php"));
+  assert.equal(capturedUrl, "https://opendashweb.com/odproxy/www.boomlings.com/database/getGJLevels21.php");
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), "-1");
+});
+\ntest("supports host-only paths and read-only GET requests", async () => {
   let captured;
-  const handler = createProxyHandler({ fetchImpl: async (url, init) => {
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async (url, init) => {
     captured = { url, method: init.method };
     return new Response("ok");
   }});
@@ -65,7 +77,7 @@ test("supports host-only paths and read-only GET requests", async () => {
 
 test("rejects arbitrary hosts and host lookalikes before fetching", async () => {
   let calls = 0;
-  const handler = createProxyHandler({ fetchImpl: async () => { calls++; return new Response("bad"); } });
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () => { calls++; return new Response("bad"); } });
   for (const path of ["evil.test/a", "boomlings.com.evil.test/a", "evilboomlings.com/a"]) {
     const response = await handler(new Request(base + path));
     assert.equal(response.status, 403);
@@ -75,7 +87,7 @@ test("rejects arbitrary hosts and host lookalikes before fetching", async () => 
 
 test("accepts Geometry Dash and Newgrounds service subdomains", async () => {
   const seen = [];
-  const handler = createProxyHandler({ fetchImpl: async (url) => { seen.push(new URL(url).hostname); return new Response("ok"); } });
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async (url) => { seen.push(new URL(url).hostname); return new Response("ok"); } });
   for (const host of ["www.boomlings.com", "robtopgames.org", "audio.ngfiles.com", "www.newgrounds.com", "geometrydashfiles.b-cdn.net", "api.geode-sdk.org"]) {
     const response = await handler(new Request(base + host + "/"));
     assert.equal(response.status, 200, host);
@@ -84,7 +96,7 @@ test("accepts Geometry Dash and Newgrounds service subdomains", async () => {
 });
 
 test("handles preflight for Pages previews and downloaded HTML", async () => {
-  const handler = createProxyHandler({ fetchImpl: async () => { throw new Error("preflight reached upstream"); } });
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () => { throw new Error("preflight reached upstream"); } });
   for (const origin of ["https://gd-webport.pages.dev", "https://feat-preview.gd-webport.pages.dev", "null"]) {
     const response = await handler(new Request(base + "www.boomlings.com/test.php", {
       method: "OPTIONS",
@@ -97,7 +109,7 @@ test("handles preflight for Pages previews and downloaded HTML", async () => {
 });
 
 test("rejects unrelated browser origins", async () => {
-  const handler = createProxyHandler({ fetchImpl: async () => new Response("unexpected") });
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () => new Response("unexpected") });
   const response = await handler(new Request(base + "www.boomlings.com/", {
     headers: { Origin: "https://attacker.example" },
   }));
@@ -107,7 +119,7 @@ test("rejects unrelated browser origins", async () => {
 
 test("follows redirects only within the allowed host list", async () => {
   const calls = [];
-  const handler = createProxyHandler({ fetchImpl: async (url, init) => {
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async (url, init) => {
     calls.push({ url, method: init.method });
     if (calls.length === 1) return new Response(null, { status: 302, headers: { Location: "/database/next.php" } });
     return new Response("redirected");
@@ -121,7 +133,7 @@ test("follows redirects only within the allowed host list", async () => {
 });
 
 test("blocks redirects to unapproved hosts", async () => {
-  const handler = createProxyHandler({ fetchImpl: async () =>
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () =>
     new Response(null, { status: 302, headers: { Location: "https://attacker.example/collect" } })
   });
   const response = await handler(new Request(base + "www.boomlings.com/start.php"));
@@ -131,7 +143,7 @@ test("blocks redirects to unapproved hosts", async () => {
 
 test("does not forward browser cookies or origin headers upstream", async () => {
   let captured;
-  const handler = createProxyHandler({ fetchImpl: async (url, init) => {
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async (url, init) => {
     captured = init.headers;
     return new Response("ok");
   }});
@@ -144,7 +156,7 @@ test("does not forward browser cookies or origin headers upstream", async () => 
 });
 
 test("preserves upstream status and safe headers while removing cookies", async () => {
-  const handler = createProxyHandler({ fetchImpl: async () => new Response("upstream error", {
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () => new Response("upstream error", {
     status: 503,
     headers: { "Content-Type": "text/plain", "X-Upstream": "yes", "Set-Cookie": "session=private" },
   }) });
@@ -157,7 +169,7 @@ test("preserves upstream status and safe headers while removing cookies", async 
 
 test("strips sensitive custom headers when a redirect changes origin", async () => {
   const calls = [];
-  const handler = createProxyHandler({ fetchImpl: async (url, init) => {
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async (url, init) => {
     calls.push({ url, headers: new Headers(init.headers) });
     if (calls.length === 1) return new Response(null, {
       status: 302,
@@ -183,7 +195,7 @@ test("strips sensitive custom headers when a redirect changes origin", async () 
 });
 
 test("rejects request bodies larger than the 32 MiB limit", async () => {
-  const handler = createProxyHandler({ fetchImpl: async () => {
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () => {
     throw new Error("oversized body reached upstream");
   }});
   const body = "x".repeat(32 * 1024 * 1024 + 1);

@@ -106,7 +106,7 @@ async function fetchRedirects(fetchImpl,initialUrl,method,headers,body,signal) {
     target=next;
   }
 }
-export function createProxyHandler({fetchImpl=globalThis.fetch,upstreamMode=process.env.UPSTREAM_MODE||"direct"}={}) {
+export function createProxyHandler({fetchImpl=globalThis.fetch,upstreamMode=process.env.UPSTREAM_MODE||"opendash"}={}) {
   if(!["direct","opendash"].includes(upstreamMode))throw new TypeError("UPSTREAM_MODE must be direct or opendash");
   const selectedFetch=upstreamMode==="opendash"
     ? (url,init)=>{
