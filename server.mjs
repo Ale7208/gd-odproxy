@@ -2,7 +2,7 @@ import http from "node:http";
 import { Readable } from "node:stream";
 
 const PREFIX = "/odproxy/";
-const MAX_BODY_BYTES = 16 * 1024 * 1024;
+const MAX_BODY_BYTES = 32 * 1024 * 1024;
 const MAX_REDIRECTS = 8;
 const METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]);
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
