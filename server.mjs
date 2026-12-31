@@ -10,6 +10,30 @@ const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 const ROOTS = Object.freeze(["boomlings.com","robtopgames.org","ngfiles.com","newgrounds.com","geometrydashfiles.b-cdn.net","geometrydashcontent.b-cdn.net","geometrydashfiles.com","geode-sdk.org","songfilehub.com","gdmobilewrlist.com"]);
 const REQUEST_HOP = new Set(["connection","keep-alive","proxy-authenticate","proxy-authorization","te","trailer","transfer-encoding","upgrade","host","content-length","accept-encoding","origin","referer","cookie","cookie2","expect"]);
 const RESPONSE_HOP = new Set([...REQUEST_HOP].filter(name=>name!=="content-length").concat("set-cookie","set-cookie2"));
+const HTTP_ERROR_DESCRIPTIONS = Object.freeze({
+  520: "The upstream returned an unknown server error.",
+  521: "The upstream web server is down.",
+  522: "The connection to the upstream web server timed out.",
+  523: "The upstream server is unreachable.",
+  524: "The upstream connected but did not respond in time.",
+  525: "The TLS handshake with the upstream failed.",
+  526: "The upstream TLS certificate is invalid.",
+  527: "The upstream gateway reported a Railgun error.",
+  598: "A network read timeout occurred.",
+  599: "A network connection timeout occurred.",
+});
+const HTTP_ERROR_STATUS_TEXT = Object.freeze({
+  520: "Unknown Error",
+  521: "Web Server Is Down",
+  522: "Connection Timed Out",
+  523: "Origin Is Unreachable",
+  524: "A Timeout Occurred",
+  525: "SSL Handshake Failed",
+  526: "Invalid SSL Certificate",
+  527: "Railgun Error",
+  598: "Network Read Timeout",
+  599: "Network Connect Timeout",
+});
 
 export function isAllowedHost(value) {
   let host=String(value||"").toLowerCase();
@@ -67,10 +91,18 @@ function responseHeaders(response,request) {
     const lower=name.toLowerCase();
     if(RESPONSE_HOP.has(lower)||lower.startsWith("cf-"))h.delete(name);
   }
+  if(h.has("content-encoding")){
+    h.delete("content-encoding");
+    h.delete("content-length");
+  }
   const origin=request.headers.get("Origin");
+  if(response.status>=400){
+    const statusText=response.statusText||http.STATUS_CODES[response.status]||HTTP_ERROR_STATUS_TEXT[response.status]||"Upstream HTTP error";
+    h.set("X-Proxy-Error-Description",HTTP_ERROR_DESCRIPTIONS[response.status]||`The upstream returned HTTP ${response.status} (${statusText}).`);
+  }
   if(origin&&allowedOrigin(origin)){
     h.set("Access-Control-Allow-Origin","*");
-    h.set("Access-Control-Expose-Headers","Content-Type, Content-Length, Location");
+    h.set("Access-Control-Expose-Headers","Content-Type, Content-Length, Location, X-Proxy-Error-Description");
   }
   h.set("Cache-Control","no-store");
   return h;
@@ -107,6 +139,51 @@ async function fetchRedirects(fetchImpl,initialUrl,method,headers,body,signal) {
     target=next;
   }
 }
+const TRANSPORT_ERRORS = Object.freeze({
+  ENOTFOUND: ["DNS_LOOKUP_FAILED", "The upstream hostname could not be resolved."],
+  EAI_AGAIN: ["DNS_TEMPORARY_FAILURE", "The DNS resolver temporarily failed; retry later."],
+  ECONNREFUSED: ["CONNECTION_REFUSED", "The upstream server refused the connection."],
+  ECONNRESET: ["CONNECTION_RESET", "The upstream server reset the connection."],
+  ETIMEDOUT: ["CONNECTION_TIMEOUT", "The upstream connection timed out."],
+  EPIPE: ["CONNECTION_BROKEN", "The upstream connection closed unexpectedly."],
+  UND_ERR_CONNECT_TIMEOUT: ["CONNECTION_TIMEOUT", "The upstream connection timed out."],
+  UND_ERR_HEADERS_TIMEOUT: ["HEADERS_TIMEOUT", "The upstream did not send response headers in time."],
+  UND_ERR_BODY_TIMEOUT: ["BODY_TIMEOUT", "The upstream response body timed out."],
+  UND_ERR_SOCKET: ["UPSTREAM_SOCKET_ERROR", "The upstream socket closed unexpectedly."],
+  ERR_TLS_CERT_ALTNAME_INVALID: ["TLS_HOSTNAME_MISMATCH", "The upstream TLS certificate does not match its hostname."],
+  CERT_HAS_EXPIRED: ["TLS_CERTIFICATE_EXPIRED", "The upstream TLS certificate has expired."],
+  DEPTH_ZERO_SELF_SIGNED_CERT: ["TLS_SELF_SIGNED_CERTIFICATE", "The upstream uses an untrusted self-signed TLS certificate."],
+  UNABLE_TO_VERIFY_LEAF_SIGNATURE: ["TLS_CERTIFICATE_UNTRUSTED", "The upstream TLS certificate chain could not be verified."],
+});
+
+function transportErrorResponse(error,target) {
+  const rawCode=error?.closeCode??error?.code??error?.cause?.code??error?.statusCode??error?.status;
+  const websocketCode=Number(rawCode);
+  const websocket=websocketCode===1005;
+  const mapped=TRANSPORT_ERRORS[String(rawCode)]||["UPSTREAM_ERROR","The proxy could not complete the upstream request."];
+  const body={
+    error:"Bad Gateway",
+    httpStatus:http.STATUS_CODES[502],
+    status:502,
+    category:websocket?"websocket":"network",
+    code:websocket?"WEBSOCKET_CLOSE_NO_STATUS":mapped[0],
+    message:websocket
+      ?"WebSocket closed without a status code (1005). This is a WebSocket close code, not an HTTP status."
+      :mapped[1],
+    details:websocket
+      ?"The upstream transport reported close code 1005. Check the WebSocket relay or gateway; HTTP status 1005 does not exist."
+      :mapped[0]==="UPSTREAM_ERROR"
+        ?String(error?.cause?.message??error?.message??mapped[1]).replace(/https?:\/\/[^\s]+/g,"[upstream URL]").slice(0,240)
+        :mapped[1],
+    upstreamHost:target.hostname,
+  };
+  if(websocket)body.transportCode=1005;
+  return new Response(JSON.stringify(body),{
+    status:502,
+    headers:{"Content-Type":"application/json; charset=utf-8","Cache-Control":"no-store"},
+  });
+}
+
 export function createProxyHandler({fetchImpl=globalThis.fetch,upstreamMode=process.env.UPSTREAM_MODE||"opendash",upstreamTimeoutMs=UPSTREAM_TIMEOUT_MS}={}) {
   if(!["direct","opendash"].includes(upstreamMode))throw new TypeError("UPSTREAM_MODE must be direct or opendash");
   const selectedFetch=upstreamMode==="opendash"
@@ -126,6 +203,13 @@ export function createProxyHandler({fetchImpl=globalThis.fetch,upstreamMode=proc
     : fetchImpl;
   return async function handle(request) {
     const incoming=new URL(request.url);
+    if(incoming.pathname==="/"&&(request.method==="GET"||request.method==="HEAD")){
+      const status={status:"online",service:"gd-odproxy",health:"/healthz"};
+      return new Response(request.method==="HEAD"?null:JSON.stringify(status),{
+        status:200,
+        headers:{"Content-Type":"application/json; charset=utf-8","Cache-Control":"no-store"},
+      });
+    }
     if(incoming.pathname==="/healthz"&&(request.method==="GET"||request.method==="HEAD"))return new Response(request.method==="HEAD"?null:"ok",{status:200,headers:{"Content-Type":"text/plain; charset=utf-8","Cache-Control":"no-store"}});
     const origin=request.headers.get("Origin");
     if(!allowedOrigin(origin))return errorResponse("Origin is not allowed.",403,request,false);
@@ -139,15 +223,22 @@ export function createProxyHandler({fetchImpl=globalThis.fetch,upstreamMode=proc
     let body;
     try{body=request.method==="GET"||request.method==="HEAD"?undefined:await readBody(request);}
     catch(error){if(error instanceof RangeError)return errorResponse("Request body is too large.",413,request);throw error;}
-    const timeoutSignal=AbortSignal.timeout(upstreamTimeoutMs);
-    const upstreamSignal=AbortSignal.any([request.signal,timeoutSignal]);
+    const timeoutController=new AbortController();
+    const timeoutId=setTimeout(()=>timeoutController.abort(new DOMException("Upstream request timed out.","TimeoutError")),upstreamTimeoutMs);
+    const upstreamSignal=AbortSignal.any([request.signal,timeoutController.signal]);
     try{
       const upstream=await fetchRedirects(selectedFetch,target,request.method,requestHeaders(request),body,upstreamSignal);
-      return new Response([204,205,304].includes(upstream.status)?null:upstream.body,{status:upstream.status,statusText:upstream.statusText,headers:responseHeaders(upstream,request)});
+      return new Response([204,205,304].includes(upstream.status)?null:upstream.body,{
+        status:upstream.status,
+        statusText:upstream.statusText||http.STATUS_CODES[upstream.status]||HTTP_ERROR_STATUS_TEXT[upstream.status]||"",
+        headers:responseHeaders(upstream,request),
+      });
     }catch(error){
-      if(request.signal.aborted||error?.name==="AbortError"&&!timeoutSignal.aborted)throw error;
-      if(timeoutSignal.aborted)return errorResponse("Upstream request timed out.",504,request);
-      return errorResponse("Upstream request failed.",502,request);
+      if(request.signal.aborted||error?.name==="AbortError"&&!timeoutController.signal.aborted)throw error;
+      if(timeoutController.signal.aborted)return errorResponse("Upstream request timed out.",504,request);
+      return transportErrorResponse(error,target);
+    }finally{
+      clearTimeout(timeoutId);
     }
   };
 }

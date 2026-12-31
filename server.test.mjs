@@ -45,8 +45,8 @@ test("returns 504 when the upstream exceeds the configured timeout", async () =>
   assert.match(await response.text(), /timed out/i);
 });
 
-test("preserves upstream response encoding metadata", async () => {
-  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () => new Response("compressed-payload", {
+test("removes stale compression metadata when fetch returns a decoded body", async () => {
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () => new Response("decoded-payload", {
     headers: {
       "Content-Type": "application/octet-stream",
       "Content-Encoding": "gzip",
@@ -54,8 +54,59 @@ test("preserves upstream response encoding metadata", async () => {
     },
   }) });
   const response = await handler(new Request(base + "www.boomlings.com/file.bin"));
-  assert.equal(response.headers.get("content-encoding"), "gzip");
-  assert.equal(response.headers.get("content-length"), "18");
+  assert.equal(response.headers.get("content-encoding"), null);
+  assert.equal(response.headers.get("content-length"), null);
+  assert.equal(await response.text(), "decoded-payload");
+});
+
+test("clears the upstream timeout after response headers so long downloads can finish", async () => {
+  let upstreamSignal;
+  const handler = createProxyHandler({
+    upstreamMode: "direct",
+    upstreamTimeoutMs: 10,
+    fetchImpl: async (_url, init) => {
+      upstreamSignal = init.signal;
+      return new Response(new ReadableStream({
+        async start(controller) {
+          await new Promise(resolve => setTimeout(resolve, 50));
+          controller.enqueue(new TextEncoder().encode("complete-download"));
+          controller.close();
+        },
+      }));
+    },
+  });
+  const response = await handler(new Request(base + "audio.ngfiles.com/song.mp3"));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(upstreamSignal.aborted, false);
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), "complete-download");
+});
+
+test("root URL reports online status without contacting an upstream", async () => {
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () => { throw new Error("unexpected fetch"); } });
+  const response = await handler(new Request("https://proxy.example/"));
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { status: "online", service: "gd-odproxy", health: "/healthz" });
+});
+
+test("opening the running server root returns its online status", async () => {
+  const server = createProxyServer({ fetchImpl: async () => { throw new Error("unexpected fetch"); } });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const response = await new Promise((resolve, reject) => {
+      http.get({ host: "127.0.0.1", port: server.address().port, path: "/" }, resolve).on("error", reject);
+    });
+    const chunks = [];
+    for await (const chunk of response) chunks.push(chunk);
+    assert.equal(response.statusCode, 200);
+    assert.deepEqual(JSON.parse(Buffer.concat(chunks).toString()), {
+      status: "online",
+      service: "gd-odproxy",
+      health: "/healthz",
+    });
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
 });
 
 test("health endpoint responds without contacting an upstream", async () => {
@@ -63,6 +114,30 @@ test("health endpoint responds without contacting an upstream", async () => {
   const response = await handler(new Request("https://proxy.example/healthz"));
   assert.equal(response.status, 200);
   assert.equal(await response.text(), "ok");
+});
+
+test("reports detailed DNS transport errors", async () => {
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () => {
+    throw Object.assign(new Error("lookup failed"), { code: "ENOTFOUND" });
+  } });
+  const response = await handler(new Request(base + "www.boomlings.com/database/getGJLevels21.php"));
+  assert.equal(response.status, 502);
+  const body = await response.json();
+  assert.equal(body.code, "DNS_LOOKUP_FAILED");
+  assert.equal(body.details, "The upstream hostname could not be resolved.");
+  assert.equal(body.httpStatus, "Bad Gateway");
+});
+
+test("recognizes WebSocket close code 1005 as a transport code, not HTTP", async () => {
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () => {
+    throw Object.assign(new Error("WebSocket closed without a status"), { code: 1005 });
+  } });
+  const response = await handler(new Request(base + "www.boomlings.com/database/getGJLevels21.php"));
+  assert.equal(response.status, 502);
+  const body = await response.json();
+  assert.equal(body.transportCode, 1005);
+  assert.equal(body.category, "websocket");
+  assert.match(body.message, /not an HTTP status/i);
 });
 
 test("maps OpenDash-style routes and preserves query, method, body and content type", async () => {
@@ -222,15 +297,34 @@ test("does not forward browser cookies or origin headers upstream", async () => 
   assert.equal(captured.has("referer"), false);
 });
 
-test("preserves upstream status and safe headers while removing cookies", async () => {
-  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () => new Response("upstream error", {
-    status: 503,
-    headers: { "Content-Type": "text/plain", "X-Upstream": "yes", "Set-Cookie": "session=private" },
-  }) });
-  const response = await handler(new Request(base + "www.boomlings.com/"));
-  assert.equal(response.status, 503);
-  assert.equal(response.headers.get("x-upstream"), "yes");
-  assert.equal(response.headers.get("set-cookie"), null);
+test("preserves standard and gateway-specific HTTP errors with readable descriptions", async () => {
+  for (const [status, description] of [
+    [404, "The upstream returned HTTP 404 (Not Found)."],
+    [429, "The upstream returned HTTP 429 (Too Many Requests)."],
+    [503, "The upstream returned HTTP 503 (Service Unavailable)."],
+    [520, "The upstream returned an unknown server error."],
+    [521, "The upstream web server is down."],
+    [522, "The connection to the upstream web server timed out."],
+    [523, "The upstream server is unreachable."],
+    [524, "The upstream connected but did not respond in time."],
+    [525, "The TLS handshake with the upstream failed."],
+    [526, "The upstream TLS certificate is invalid."],
+    [527, "The upstream gateway reported a Railgun error."],
+    [598, "A network read timeout occurred."],
+    [599, "A network connection timeout occurred."],
+  ]) {
+    const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () => new Response("upstream error", {
+      status,
+      headers: { "Content-Type": "text/plain", "X-Upstream": "yes", "Set-Cookie": "session=private" },
+    }) });
+    const response = await handler(new Request(base + "www.boomlings.com/"));
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get("x-proxy-error-description"), description, String(status));
+    assert.equal(response.headers.get("x-upstream"), "yes");
+    assert.equal(response.headers.get("set-cookie"), null);
+    assert.equal(await response.text(), "upstream error");
+    if (status === 521) assert.equal(response.statusText, "Web Server Is Down");
+  }
 });
 
 

@@ -27,13 +27,15 @@ Set `UPSTREAM_MODE` to select the upstream transport:
 UPSTREAM_MODE=direct PORT=10000 npm start
 ```
 
-Proxy requests use `/odproxy/<approved-host>/<path>?<query>`. The health endpoint is `/healthz`.
+Opening the base URL (`/`) directly reports the service status as JSON, for example `{"status":"online","service":"gd-odproxy","health":"/healthz"}`. The `/healthz` endpoint is also available for health checks. Proxy requests use `/odproxy/<approved-host>/<path>?<query>`.
 
 ## Allowed upstream domains
 
 The proxy accepts these domains and their subdomains: `boomlings.com`, `robtopgames.org`, `ngfiles.com`, `newgrounds.com`, `geometrydashfiles.b-cdn.net`, `geometrydashcontent.b-cdn.net`, `geometrydashfiles.com`, `geode-sdk.org`, `songfilehub.com`, and `gdmobilewrlist.com`. Redirect destinations are checked against the same allowlist.
 
-Browser origins are restricted to `gd-webport.pages.dev` and its subdomains, plus localhost for development. Browser cookies and hop-by-hop headers are not forwarded. Request bodies are limited to 32 MiB. Upstream requests have a 30-second timeout. Byte-range requests and partial-content responses are forwarded for media seeking and resumable downloads.
+Browser origins are restricted to `gd-webport.pages.dev` and its subdomains, plus localhost for development. Browser cookies and hop-by-hop headers are not forwarded. Request bodies are limited to 32 MiB. The 30-second upstream timeout applies only until response headers arrive; downloads and audio streams are allowed to finish afterward, while client-disconnect cancellation remains active. Byte-range requests and partial-content responses are forwarded for media seeking and resumable downloads.
+
+Upstream HTTP statuses are preserved, including common gateway-specific statuses (520–527, 598, and 599). Error responses include an `X-Proxy-Error-Description` header, exposed to approved browser origins. Network and TLS failures return a JSON error with a category, stable error code, explanation, and upstream hostname. WebSocket close code `1005` is identified as a transport code—not an HTTP status—and reported separately.
 
 ## Docker
 
