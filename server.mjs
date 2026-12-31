@@ -111,8 +111,7 @@ export function createProxyHandler({fetchImpl=globalThis.fetch,upstreamMode=proc
   const selectedFetch=upstreamMode==="opendash"
     ? (url,init)=>{
         const target=new URL(url);
-        /* The legacy Geometry Dash content CDN is not covered by OpenDash's
-           bridge. Keep this one exact, allowlisted CDN on the proxy's direct
+        /* Keep this exact, allowlisted legacy CDN on the proxy's direct
            upstream transport; all other hosts continue through OpenDash. */
         if(target.hostname==="geometrydashcontent.b-cdn.net"||target.hostname.endsWith(".geometrydashcontent.b-cdn.net")){
           return fetchImpl(target.href,init);
