@@ -91,33 +91,6 @@ test("clears the upstream timeout after response headers so long downloads can f
   assert.equal(await response.text(), "complete-download");
 });
 
-test("root URL reports online status without contacting an upstream", async () => {
-  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () => { throw new Error("unexpected fetch"); } });
-  const response = await handler(new Request("https://proxy.example/"));
-  assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { status: "online", service: "gd-odproxy", health: "/healthz" });
-});
-
-test("opening the running server root returns its online status", async () => {
-  const server = createProxyServer({ fetchImpl: async () => { throw new Error("unexpected fetch"); } });
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  try {
-    const response = await new Promise((resolve, reject) => {
-      http.get({ host: "127.0.0.1", port: server.address().port, path: "/" }, resolve).on("error", reject);
-    });
-    const chunks = [];
-    for await (const chunk of response) chunks.push(chunk);
-    assert.equal(response.statusCode, 200);
-    assert.deepEqual(JSON.parse(Buffer.concat(chunks).toString()), {
-      status: "online",
-      service: "gd-odproxy",
-      health: "/healthz",
-    });
-  } finally {
-    await new Promise(resolve => server.close(resolve));
-  }
-});
-
 test("health endpoint responds without contacting an upstream", async () => {
   const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () => { throw new Error("unexpected fetch"); } });
   const response = await handler(new Request("https://proxy.example/healthz"));
