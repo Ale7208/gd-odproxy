@@ -182,11 +182,11 @@ test("strips sensitive custom headers when a redirect changes origin", async () 
   assert.equal(calls[1].headers.get("x-trace-id"), "trace-123");
 });
 
-test("rejects request bodies larger than the configured limit", async () => {
+test("rejects request bodies larger than the 32 MiB limit", async () => {
   const handler = createProxyHandler({ fetchImpl: async () => {
     throw new Error("oversized body reached upstream");
   }});
-  const body = "x".repeat(16 * 1024 * 1024 + 1);
+  const body = "x".repeat(32 * 1024 * 1024 + 1);
   const response = await handler(new Request(base + "www.boomlings.com/upload.php", {
     method: "POST",
     body,
