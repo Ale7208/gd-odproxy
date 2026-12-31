@@ -52,6 +52,20 @@ test("routes approved requests through OpenDash when configured as the upstream"
 });
 
 
+test("routes the legacy Geometry Dash content CDN directly when OpenDash is the configured upstream", async () => {
+  let captured;
+  const handler = createProxyHandler({ upstreamMode: "opendash", fetchImpl: async (url, init) => {
+    captured = { url, method: init.method };
+    return new Response("legacy audio", { status: 200, headers: { "Content-Type": "audio/mpeg" } });
+  }});
+  const response = await handler(new Request(base + "geometrydashcontent.b-cdn.net/legacy/song.mp3"));
+  assert.equal(captured.url, "https://geometrydashcontent.b-cdn.net/legacy/song.mp3");
+  assert.equal(captured.method, "GET");
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("content-type"), "audio/mpeg");
+  assert.equal(await response.text(), "legacy audio");
+});
+
 test("uses OpenDash by default when no upstream mode is configured", async () => {
   let capturedUrl;
   const handler = createProxyHandler({ fetchImpl: async (url) => {
@@ -88,11 +102,11 @@ test("rejects arbitrary hosts and host lookalikes before fetching", async () => 
 test("accepts Geometry Dash and Newgrounds service subdomains", async () => {
   const seen = [];
   const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async (url) => { seen.push(new URL(url).hostname); return new Response("ok"); } });
-  for (const host of ["www.boomlings.com", "robtopgames.org", "audio.ngfiles.com", "www.newgrounds.com", "geometrydashfiles.b-cdn.net", "api.geode-sdk.org"]) {
+  for (const host of ["www.boomlings.com", "robtopgames.org", "audio.ngfiles.com", "www.newgrounds.com", "geometrydashfiles.b-cdn.net", "geometrydashcontent.b-cdn.net", "api.geode-sdk.org"]) {
     const response = await handler(new Request(base + host + "/"));
     assert.equal(response.status, 200, host);
   }
-  assert.equal(seen.length, 6);
+  assert.equal(seen.length, 7);
 });
 
 test("handles preflight for Pages previews and downloaded HTML", async () => {
