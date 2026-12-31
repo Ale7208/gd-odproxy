@@ -479,3 +479,122 @@ test("aborts an upstream request when the HTTP client disconnects", async () => 
   assert.equal(upstreamSignal.aborted, true);
   await new Promise(resolve => server.close(resolve));
 });
+
+
+test("preserves HEAD when following a 303 redirect", async () => {
+  const methods = [];
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async (_url, init) => {
+    methods.push(init.method);
+    if (methods.length === 1) return new Response(null, { status: 303, headers: { Location: "/next" } });
+    return new Response(null, { status: 200 });
+  }});
+  const response = await handler(new Request(base + "www.boomlings.com/start.php", { method: "HEAD" }));
+  assert.equal(response.status, 200);
+  assert.deepEqual(methods, ["HEAD", "HEAD"]);
+});
+
+test("removes stale length metadata and cancels the replaced upstream diagnostic body", async () => {
+  let canceled = false;
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () => new Response(
+    new ReadableStream({ cancel() { canceled = true; } }),
+    { status: 502, headers: { "Content-Length": "9876", "Content-Type": "text/html" } },
+  )});
+  const response = await handler(new Request(base + "www.boomlings.com/start.php", {
+    headers: { Accept: "text/html" },
+  }));
+  assert.equal(response.status, 502);
+  assert.equal(response.headers.get("content-length"), null);
+  assert.equal(response.headers.get("content-type"), "application/json; charset=utf-8");
+  assert.equal(canceled, true);
+  assert.equal((await response.json()).returnedResponse.status, 502);
+});
+
+test("attributes redirect-chain statuses to the hop that actually returned them", async () => {
+  let calls = 0;
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () => {
+    calls++;
+    if (calls === 1) return new Response(null, {
+      status: 302,
+      headers: { Location: "https://audio.ngfiles.com/song.mp3" },
+    });
+    return new Response("audio", { status: 206 });
+  }});
+  const response = await handler(new Request(base + "www.boomlings.com/start.php"));
+  assert.equal(response.status, 206);
+  assert.equal(response.headers.get("x-odproxy-status"), "200");
+  assert.equal(response.headers.get("x-opendash-status"), "not-used");
+  assert.equal(response.headers.get("x-boomlings-status"), "302");
+});
+
+test("keeps the OpenDash status when a redirect continues through a direct CDN hop", async () => {
+  let calls = 0;
+  const handler = createProxyHandler({ upstreamMode: "opendash", fetchImpl: async (url) => {
+    calls++;
+    if (url.startsWith("https://opendashweb.com/")) return new Response(null, {
+      status: 302,
+      headers: { Location: "https://geometrydashcontent.b-cdn.net/song.mp3" },
+    });
+    return new Response("audio", { status: 206 });
+  }});
+  const response = await handler(new Request(base + "www.boomlings.com/start.php"));
+  assert.equal(response.status, 206);
+  assert.equal(response.headers.get("x-opendash-status"), "302");
+  assert.equal(response.headers.get("x-boomlings-status"), "not-reported");
+});
+
+test("bounds concurrent buffered request bodies and streams incoming HTTP bodies once", async () => {
+  let started = 0;
+  let releaseReads;
+  const readsGate = new Promise(resolve => { releaseReads = resolve; });
+  const handler = createProxyHandler({ upstreamMode: "direct", fetchImpl: async () => new Response("ok") });
+  const requests = Array.from({ length: 5 }, () => handler(new Request(base + "www.boomlings.com/upload.php", {
+    method: "POST",
+    body: new ReadableStream({
+      type: "bytes",
+      async pull(controller) {
+        started++;
+        await readsGate;
+        controller.enqueue(new TextEncoder().encode("payload"));
+        controller.close();
+      },
+    }),
+    duplex: "half",
+  })));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(started, 2);
+  releaseReads();
+  const responses = await Promise.all(requests);
+  assert.deepEqual(responses.map(response => response.status), [200, 200, 200, 200, 200]);
+});
+
+
+test("streams HTTP request bodies into the single bounded body reader", async () => {
+  let receivedBody;
+  const server = createProxyServer({
+    upstreamMode: "direct",
+    fetchImpl: async (_url, init) => {
+      receivedBody = await new Response(init.body).text();
+      return new Response("ok");
+    },
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  const result = await new Promise((resolve, reject) => {
+    const request = http.request({
+      host: "127.0.0.1",
+      port: address.port,
+      path: "/odproxy/www.boomlings.com/upload.php",
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    }, response => {
+      const chunks = [];
+      response.on("data", chunk => chunks.push(chunk));
+      response.on("end", () => resolve({ status: response.statusCode, body: Buffer.concat(chunks).toString() }));
+    });
+    request.on("error", reject);
+    request.end("levelData=streamed-body");
+  });
+  assert.deepEqual(result, { status: 200, body: "ok" });
+  assert.equal(receivedBody, "levelData=streamed-body");
+  await new Promise(resolve => server.close(resolve));
+});
